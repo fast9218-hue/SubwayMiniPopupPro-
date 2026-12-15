@@ -333,7 +333,8 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                 stops.firstOrNull()?.let { sName ->
                     val g = findGeo(sName) ?: return@let
                     Location.distanceBetween(loc.latitude, loc.longitude, g.lat, g.lng, distOut)
-                    if (bestMatch == null || distOut[0] < bestMatch!!.distanceMeters) {
+                    val curBest = bestMatch
+                    if (curBest == null || distOut[0] < curBest.distanceMeters) {
                         bestMatch = MatchResult(legIdx, 0, 0f, distOut[0])
                     }
                 }
@@ -365,12 +366,14 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                     val continuityPenalty = if (legIdx == trip.activeLegIndex && abs(i - trip.activeStopIndex) <= 1) 0f else 35f
                     val scoreDist = perpDist + continuityPenalty
 
-                    if (bestMatch == null || scoreDist < bestMatch!!.distanceMeters) {
+                    val curBest = bestMatch
+                    if (curBest == null || scoreDist < curBest.distanceMeters) {
                         bestMatch = MatchResult(legIdx, i, t.toFloat().coerceIn(0.02f, 0.98f), scoreDist)
                     }
                 } else if (gA != null) {
                     Location.distanceBetween(loc.latitude, loc.longitude, gA.lat, gA.lng, distOut)
-                    if (bestMatch == null || distOut[0] < bestMatch!!.distanceMeters) {
+                    val curBest = bestMatch
+                    if (curBest == null || distOut[0] < curBest.distanceMeters) {
                         bestMatch = MatchResult(legIdx, i, 0.05f, distOut[0])
                     }
                 }

@@ -219,37 +219,59 @@ object TripStorage {
     private const val KEY_POS_X = "popup_pos_x"
     private const val KEY_POS_Y = "popup_pos_y"
 
-    fun loadSettings(context: Context): PopupSettings {
+    private const val KEY_LAST_CRASH = "last_crash_log"
+
+    fun loadSettings(context: Context): PopupSettings = runCatching {
         val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        return PopupSettings(
+        PopupSettings(
             opacity = sp.getFloat(KEY_OPACITY, 0.92f).coerceIn(0.65f, 0.98f),
             fontScale = sp.getFloat(KEY_FONT_SCALE, 1.0f).coerceIn(0.85f, 1.35f),
             alertBeforeStops = sp.getInt(KEY_ALERT_STOPS, 1).coerceIn(1, 3),
             ttsEnabled = sp.getBoolean(KEY_TTS, false)
         )
-    }
+    }.getOrDefault(PopupSettings())
 
     fun saveSettings(context: Context, settings: PopupSettings) {
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putFloat(KEY_OPACITY, settings.opacity)
-            .putFloat(KEY_FONT_SCALE, settings.fontScale)
-            .putInt(KEY_ALERT_STOPS, settings.alertBeforeStops)
-            .putBoolean(KEY_TTS, settings.ttsEnabled)
-            .apply()
+        runCatching {
+            context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putFloat(KEY_OPACITY, settings.opacity)
+                .putFloat(KEY_FONT_SCALE, settings.fontScale)
+                .putInt(KEY_ALERT_STOPS, settings.alertBeforeStops)
+                .putBoolean(KEY_TTS, settings.ttsEnabled)
+                .apply()
+        }
     }
 
-    fun loadPopupPos(context: Context): Pair<Int, Int>? {
+    fun loadPopupPos(context: Context): Pair<Int, Int>? = runCatching {
         val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         if (!sp.contains(KEY_POS_X) || !sp.contains(KEY_POS_Y)) return null
-        return Pair(sp.getInt(KEY_POS_X, 28), sp.getInt(KEY_POS_Y, 140))
-    }
+        Pair(sp.getInt(KEY_POS_X, 28), sp.getInt(KEY_POS_Y, 140))
+    }.getOrNull()
 
     fun savePopupPos(context: Context, x: Int, y: Int) {
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putInt(KEY_POS_X, x)
-            .putInt(KEY_POS_Y, y)
-            .apply()
+        runCatching {
+            context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putInt(KEY_POS_X, x)
+                .putInt(KEY_POS_Y, y)
+                .apply()
+        }
     }
+
+    fun saveLastCrash(context: Context, log: String) {
+        runCatching {
+            context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_LAST_CRASH, log.take(800))
+                .commit()
+        }
+    }
+
+    fun popLastCrash(context: Context): String? = runCatching {
+        val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val msg = sp.getString(KEY_LAST_CRASH, null)
+        if (msg != null) sp.edit().remove(KEY_LAST_CRASH).apply()
+        msg
+    }.getOrNull()
 }

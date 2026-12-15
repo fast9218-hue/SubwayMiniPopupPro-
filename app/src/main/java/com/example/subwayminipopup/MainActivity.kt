@@ -74,6 +74,13 @@ private fun checkPermissions(context: Context): AppPermissionStatus {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            TripStorage.saveLastCrash(applicationContext, "${e.javaClass.simpleName}: ${e.message}
+${e.stackTrace.take(5).joinToString("
+")}")
+            prevHandler?.uncaughtException(t, e)
+        }
         setContent {
             var isDark by remember { mutableStateOf(true) }
             val scheme = if (isDark) {
@@ -107,13 +114,15 @@ class MainActivity : ComponentActivity() {
                         )
                     },
                     onLaunchOverlay = { trip ->
-                        SubwayOverlayService.activeTripFlow.value = trip.copy(activeLegIndex = 0, activeStopIndex = 0)
-                        if (!Settings.canDrawOverlays(this)) {
-                            startActivity(
-                                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
-                            )
-                        } else {
-                            ContextCompat.startForegroundService(this, Intent(this, SubwayOverlayService::class.java))
+                        runCatching {
+                            SubwayOverlayService.activeTripFlow.value = trip.copy(activeLegIndex = 0, activeStopIndex = 0)
+                            if (!Settings.canDrawOverlays(this)) {
+                                startActivity(
+                                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                                )
+                            } else {
+                                ContextCompat.startForegroundService(this, Intent(this, SubwayOverlayService::class.java))
+                            }
                         }
                     }
                 )
@@ -171,8 +180,8 @@ fun SubwayMiniPopupProApp(
     }
 
     LaunchedEffect(Unit) {
-        SubwayOverlayService.settingsFlow.value = settings
-        repo = SubwayDataRepository.load(context)
+        runCatching { SubwayOverlayService.settingsFlow.value = settings }
+        repo = runCatching { SubwayDataRepository.load(context) }.getOrNull()
     }
 
     fun persistTrips(updated: List<MultimodalTrip>) {

@@ -950,8 +950,15 @@ fun SettingsTabContent(
     onOpenAppSettings: () -> Unit,
     onUpdate: (PopupSettings) -> Unit
 ) {
-    var apiKey by remember { mutableStateOf("") }
-    var keyDiagnosis by remember { mutableStateOf("공공데이터포털 / 서울시 일반 인증키를 입력해 자동 진단하세요.") }
+    val ctx = LocalContext.current
+    val sp = remember { ctx.getSharedPreferences("smp_pro_trips", Context.MODE_PRIVATE) }
+    var apiKey by remember { mutableStateOf(sp.getString("bus_api_key", "") ?: "") }
+    var keyDiagnosis by remember {
+        mutableStateOf(
+            if (apiKey.isNotBlank()) "✓ 저장된 인증키가 적용되어 있습니다. (${BusApiFixed.diagnoseKey(apiKey)})"
+            else "공공데이터포털 / 서울시 일반 인증키를 입력해 저장·진단하세요."
+        )
+    }
 
     LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
@@ -1004,10 +1011,31 @@ fun SettingsTabContent(
         item {
             ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("API 키 자동 진단", fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
-                    OutlinedTextField(value = apiKey, onValueChange = { apiKey = it }, label = { Text("일반 인증키 (인코딩·디코딩 무관)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                    Button(onClick = { keyDiagnosis = BusApiFixed.diagnoseKey(apiKey) }, modifier = Modifier.fillMaxWidth()) {
-                        Text("인증키 진단", fontWeight = FontWeight.Bold)
+                    Text("API 키 저장 및 자동 진단", fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
+                    OutlinedTextField(
+                        value = apiKey,
+                        onValueChange = {
+                            apiKey = it
+                            sp.edit().putString("bus_api_key", it.trim()).apply()
+                        },
+                        label = { Text("일반 인증키 (인코딩·디코딩 무관)") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
+                    )
+                    Button(
+                        onClick = {
+                            val trimmed = apiKey.trim()
+                            apiKey = trimmed
+                            sp.edit().putString("bus_api_key", trimmed).apply()
+                            keyDiagnosis = if (trimmed.isNotEmpty()) {
+                                "✓ 인증키가 저장되었습니다. " + BusApiFixed.diagnoseKey(trimmed)
+                            } else {
+                                BusApiFixed.diagnoseKey(trimmed)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("인증키 저장 및 진단", fontWeight = FontWeight.Bold)
                     }
                     Text(keyDiagnosis, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }

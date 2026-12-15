@@ -76,9 +76,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { t, e ->
-            TripStorage.saveLastCrash(applicationContext, "${e.javaClass.simpleName}: ${e.message}
-${e.stackTrace.take(5).joinToString("
-")}")
+            TripStorage.saveLastCrash(applicationContext, "${e.javaClass.simpleName}: ${e.message} | ${e.stackTrace.take(5).joinToString(" / ")}")
             prevHandler?.uncaughtException(t, e)
         }
         setContent {

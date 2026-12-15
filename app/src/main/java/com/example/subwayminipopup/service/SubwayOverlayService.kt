@@ -157,7 +157,7 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
             showOverlayIfPermitted()
         }
         startLocationUpdates()
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
@@ -487,6 +487,8 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
             }
         }
 
+        container.setViewTreeLifecycleOwner(this@SubwayOverlayService)
+        container.setViewTreeSavedStateRegistryOwner(this@SubwayOverlayService)
         val view = ComposeView(this)
         overlayView = container
         container.addView(view)

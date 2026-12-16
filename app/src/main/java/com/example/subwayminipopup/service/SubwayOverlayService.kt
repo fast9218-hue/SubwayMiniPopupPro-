@@ -91,6 +91,7 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         val settingsFlow = MutableStateFlow(PopupSettings())
         val currentLocationFlow = MutableStateFlow<Location?>(null)
         val lastGpsFixMsFlow = MutableStateFlow(0L)
+        val liveSpeedMpsFlow = MutableStateFlow<Float?>(null)
     }
 
     private data class StationGeo(val lat: Double, val lng: Double, val mps: Double)
@@ -111,6 +112,14 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
 
     private val builtInBusStopGeo: Map<String, StationGeo> = mapOf(
         "제일시장" to StationGeo(37.459265, 126.673197, 8.5),
+        "도화IC" to StationGeo(37.461350, 126.668900, 8.5),
+        "도화1동행정복지센터" to StationGeo(37.461200, 126.669400, 8.5),
+        "도화초·수봉도서관" to StationGeo(37.463100, 126.664800, 8.5),
+        "도화초등학교·수봉도서관" to StationGeo(37.463100, 126.664800, 8.5),
+        "수봉공원·수봉문화회관입구" to StationGeo(37.464850, 126.660900, 8.5),
+        "수봉공원·인천수봉문화회관입구" to StationGeo(37.464850, 126.660900, 8.5),
+        "옛시민회관쉼터" to StationGeo(37.458150, 126.676800, 8.5),
+        "시민공원역" to StationGeo(37.457350, 126.680650, 8.5),
         "미추홀구청" to StationGeo(37.465173, 126.650636, 8.5),
         "미추홀구청입구" to StationGeo(37.465173, 126.650636, 8.5),
         "인하대후문" to StationGeo(37.451266, 126.655847, 8.5),
@@ -156,6 +165,10 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         }
         currentLocationFlow.value = loc
         lastGpsFixMsFlow.value = System.currentTimeMillis()
+        if (loc.hasSpeed() && loc.speed in 2.5f..36.0f && loc.accuracy <= 65f) {
+            val prevSpd = liveSpeedMpsFlow.value
+            liveSpeedMpsFlow.value = if (prevSpd == null) loc.speed else (prevSpd * 0.7f + loc.speed * 0.3f)
+        }
     }
 
     override fun onCreate() {
@@ -255,7 +268,7 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
             val arr = JSONArray(text)
             val map = HashMap<String, StationGeo>(arr.length())
             for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
+                val o = arr.optJSONObject(i) ?: continue
                 val name = o.optString("name", "").trim()
                 val lat = o.optDouble("lat", Double.NaN)
                 val lng = o.optDouble("lng", Double.NaN)
@@ -348,6 +361,35 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         return null
     }
 
+    private fun expandKnownBusStops(trip: MultimodalTrip): MultimodalTrip {
+        var changed = false
+        val newLegs = trip.legs.map { leg ->
+            if (leg is BusLeg && leg.stops.size <= 2) {
+                val from = leg.stops.firstOrNull()?.trim().orEmpty()
+                val to = leg.stops.lastOrNull()?.trim().orEmpty()
+                val routeClean = leg.routeNo.trim().removeSuffix("번")
+                val expanded: List<String>? = when {
+                    routeClean == "33" && from.contains("제물포") && to.contains("제일시장") ->
+                        listOf("제물포역", "수봉공원·수봉문화회관입구", "도화초·수봉도서관", "도화IC", "제일시장")
+                    routeClean == "33" && from.contains("제일시장") && to.contains("제물포") ->
+                        listOf("제일시장", "도화1동행정복지센터", "도화초·수봉도서관", "수봉공원·수봉문화회관입구", "제물포역")
+                    (routeClean == "511" || routeClean == "21" || routeClean == "13" || routeClean == "4") &&
+                        from.contains("제물포") && to.contains("제일시장") ->
+                        listOf("제물포역", "수봉공원·수봉문화회관입구", "도화초·수봉도서관", "도화IC", "제일시장")
+                    (routeClean == "511" || routeClean == "21" || routeClean == "13" || routeClean == "4") &&
+                        from.contains("제일시장") && to.contains("제물포") ->
+                        listOf("제일시장", "도화1동행정복지센터", "도화초·수봉도서관", "수봉공원·수봉문화회관입구", "제물포역")
+                    else -> null
+                }
+                if (expanded != null) {
+                    changed = true
+                    leg.copy(stops = expanded)
+                } else leg
+            } else leg
+        }
+        return if (changed) trip.copy(legs = newLegs) else trip
+    }
+
     @Suppress("DEPRECATION")
     private suspend fun resolveMissingStopsWithGeocoder(trip: MultimodalTrip): Boolean = withContext(Dispatchers.IO) {
         var resolvedAny = false
@@ -369,16 +411,100 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         resolvedAny
     }
 
-    private fun estimateSegmentSeconds(curStop: String, nextStop: String, isExpress: Boolean): Int {
+    private fun estimateSegmentSeconds(
+        curStop: String,
+        nextStop: String,
+        leg: com.example.subwayminipopup.data.TripLeg?,
+        liveSpeedMps: Float? = null
+    ): Int {
+        val isBus = leg is BusLeg
+        val isExpress = leg is SubwayLeg && leg.isExpress
         val g1 = findGeo(curStop)
         val g2 = findGeo(nextStop)
-        if (g1 == null || g2 == null) return if (isExpress) 145 else 110
+        if (g1 == null || g2 == null) {
+            return when {
+                isBus -> 150
+                isExpress -> 165
+                else -> 120
+            }
+        }
         val out = FloatArray(1)
         Location.distanceBetween(g1.lat, g1.lng, g2.lat, g2.lng, out)
         val distM = out[0].toDouble()
-        val speedMps = if (isExpress) (g1.mps * 1.25).coerceAtLeast(15.0) else g1.mps.coerceAtLeast(10.5)
-        val travelSec = (distM / speedMps) + 22.0 // include station dwell/accel time
-        return travelSec.roundToInt().coerceIn(55, 240)
+        val baseSpeed = when {
+            isBus -> 6.5
+            isExpress -> 17.8
+            else -> 14.0
+        }
+        val effectiveSpeed = if (liveSpeedMps != null) {
+            val clampedLive = when {
+                isBus -> liveSpeedMps.toDouble().coerceIn(3.5, 14.0)
+                isExpress -> liveSpeedMps.toDouble().coerceIn(11.0, 25.0)
+                else -> liveSpeedMps.toDouble().coerceIn(9.0, 21.0)
+            }
+            baseSpeed * 0.7 + clampedLive * 0.3
+        } else baseSpeed
+        val dwellSec = when {
+            isBus -> 25.0
+            isExpress -> 28.0
+            else -> 24.0
+        }
+        val travelSec = (distM / effectiveSpeed) + dwellSec
+        return when {
+            isBus -> travelSec.roundToInt().coerceIn(45, 480)
+            isExpress -> travelSec.roundToInt().coerceIn(60, 360)
+            else -> travelSec.roundToInt().coerceIn(55, 260)
+        }
+    }
+
+    private fun transferBufferSeconds(fromLeg: com.example.subwayminipopup.data.TripLeg, toLeg: com.example.subwayminipopup.data.TripLeg): Int {
+        if (fromLeg is SubwayLeg && toLeg is SubwayLeg) {
+            val l1 = fromLeg.line.substringBefore("(").trim()
+            val l2 = toLeg.line.substringBefore("(").trim()
+            return if (l1 == l2) 120 else 240
+        }
+        return 240
+    }
+
+    private fun computeTotalRemainingSeconds(
+        trip: MultimodalTrip,
+        curIdx: Int,
+        segmentProgress: Float,
+        liveSpeedMps: Float?
+    ): Int {
+        var totalSec = 0
+        val curLeg = trip.currentLeg ?: return 60
+        val curStops = curLeg.stopNames
+        if (curStops.size >= 2) {
+            for (i in curIdx until curStops.lastIndex) {
+                val segSec = estimateSegmentSeconds(
+                    curStops[i],
+                    curStops[i + 1],
+                    curLeg,
+                    if (i == curIdx) liveSpeedMps else null
+                )
+                totalSec += if (i == curIdx) {
+                    ((1f - segmentProgress.coerceIn(0f, 1f)) * segSec).roundToInt()
+                } else {
+                    segSec
+                }
+            }
+        }
+        var prevLeg = curLeg
+        for (legIdx in (trip.activeLegIndex + 1) until trip.legs.size) {
+            val nextLeg = trip.legs[legIdx]
+            totalSec += transferBufferSeconds(prevLeg, nextLeg)
+            val stops = nextLeg.stopNames
+            if (stops.size >= 2) {
+                for (i in 0 until stops.lastIndex) {
+                    totalSec += estimateSegmentSeconds(stops[i], stops[i + 1], nextLeg, null)
+                }
+            } else {
+                totalSec += nextLeg.estimatedMinutes * 60
+            }
+            prevLeg = nextLeg
+        }
+        return totalSec.coerceAtLeast(30)
     }
 
     /**
@@ -567,6 +693,7 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                 val settings by settingsFlow.collectAsState()
                 val currentLocation by currentLocationFlow.collectAsState()
                 val lastGpsFixMs by lastGpsFixMsFlow.collectAsState()
+                val liveSpeedMps by liveSpeedMpsFlow.collectAsState()
 
                 var expanded by remember { mutableStateOf(false) }
                 var isAutoRunning by remember { mutableStateOf(true) }
@@ -581,7 +708,7 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                 // Live 15-second wall-clock ticker so ETA ("18:13 도착") never goes stale
                 LaunchedEffect(Unit) {
                     while (true) {
-                        delay(15_000L)
+                        delay(5_000L)
                         clockTick = System.currentTimeMillis()
                     }
                 }
@@ -601,11 +728,16 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                     return true
                 }
 
-                // Resolve any custom bus stop coordinates via Geocoder when trip loads
+                // Expand known intermediate bus stops (e.g. 33번 제물포역↔제일시장) & resolve custom stop GPS coords
                 LaunchedEffect(trip?.id) {
-                    val t = trip ?: return@LaunchedEffect
-                    val added = resolveMissingStopsWithGeocoder(t)
-                    if (added && !fastPreview && System.currentTimeMillis() >= manualOverrideUntilMs) {
+                    val rawTrip = trip ?: return@LaunchedEffect
+                    val expandedTrip = expandKnownBusStops(rawTrip)
+                    val expandedChanged = expandedTrip !== rawTrip
+                    if (expandedChanged) {
+                        activeTripFlow.value = expandedTrip
+                    }
+                    val added = resolveMissingStopsWithGeocoder(expandedTrip)
+                    if ((expandedChanged || added) && !fastPreview && System.currentTimeMillis() >= manualOverrideUntilMs) {
                         syncToGpsLocation()
                     }
                 }
@@ -652,9 +784,9 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                 val afterNextName = if (curIdx + 2 < stops.size) stops[curIdx + 2] else null
                 val remainInLeg = (stops.size - 1 - curIdx).coerceAtLeast(0)
 
-                val segmentTotalSec = remember(curName, nextName, fastPreview, leg) {
+                val segmentTotalSec = remember(curName, nextName, fastPreview, leg, liveSpeedMps) {
                     if (fastPreview) 6
-                    else estimateSegmentSeconds(curName, nextName, leg is SubwayLeg && leg.isExpress)
+                    else estimateSegmentSeconds(curName, nextName, leg, liveSpeedMps)
                 }
 
                 // Arrival / transfer alert (vibration + optional Korean TTS)
@@ -701,19 +833,14 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                     curRem + futureRem
                 }
 
-                val totalRemainMinutes = remember(trip, curIdx, segmentProgress) {
-                    val t = trip ?: return@remember 0
-                    val curLeg = t.currentLeg ?: return@remember 0
-                    val legSegs = (curLeg.stopNames.size - 1).coerceAtLeast(1)
-                    val curLegRemRatio = ((legSegs - curIdx - (if (hasNextInLeg) segmentProgress else 0f)) / legSegs.toFloat()).coerceIn(0f, 1f)
-                    val curLegRemMin = (curLeg.estimatedMinutes * curLegRemRatio).roundToInt()
-                    val futureLegs = t.legs.drop(t.activeLegIndex + 1)
-                    val futureMin = futureLegs.sumOf { it.estimatedMinutes } + (futureLegs.size * 3)
-                    (curLegRemMin + futureMin).coerceAtLeast(1)
+                val totalRemainSeconds = remember(trip, curIdx, segmentProgress, liveSpeedMps) {
+                    val t = trip ?: return@remember 60
+                    computeTotalRemainingSeconds(t, curIdx, segmentProgress, liveSpeedMps)
                 }
+                val totalRemainMinutes = ceil(totalRemainSeconds / 60.0).toInt().coerceAtLeast(1)
 
-                val etaClockText = remember(totalRemainMinutes, clockTick) {
-                    val etaMillis = System.currentTimeMillis() + totalRemainMinutes * 60_000L
+                val etaClockText = remember(totalRemainSeconds, clockTick) {
+                    val etaMillis = System.currentTimeMillis() + totalRemainSeconds * 1000L
                     SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(etaMillis))
                 }
 

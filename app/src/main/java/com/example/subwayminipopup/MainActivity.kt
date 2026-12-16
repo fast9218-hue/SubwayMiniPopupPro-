@@ -874,18 +874,114 @@ fun AutoSearchSection(
     }
 }
 
+private val BUS_STOP_COORDS_MAP = mapOf(
+    "BS_INHA_UNIV" to Pair(37.451266, 126.655847),
+    "BS_JEIL_MKT" to Pair(37.459265, 126.673197),
+    "BS_MICHUHOL" to Pair(37.465173, 126.650636),
+    "BS_JEMULPO" to Pair(37.466769, 126.656666),
+    "BS_JUAN_N" to Pair(37.465850, 126.679742),
+    "BS_BUPYEONG" to Pair(37.489950, 126.724506),
+    "BS_MYEONGHAK" to Pair(37.384653, 126.935433),
+    "BS_ANYANG" to Pair(37.401592, 126.922874),
+    "BS_SINDORIM" to Pair(37.508787, 126.891144),
+    "BS_HONGDAE" to Pair(37.556790, 126.923708),
+    "BS_SEOUL_ST" to Pair(37.555800, 126.972135),
+    "BS_GANGNAM" to Pair(37.497990, 127.027912),
+    "BS_GANGNAM_NOARS" to Pair(37.500622, 127.036456),
+    "BS_SADANG" to Pair(37.476538, 126.981544),
+    "BS_PANGYO" to Pair(37.394761, 127.112217)
+)
+
 @Composable
 fun BusTabContent(onLaunchOverlay: (MultimodalTrip) -> Unit) {
+    val context = LocalContext.current
     var query by remember { mutableStateOf("") }
-    val stops = remember(query) {
-        val q = query.trim()
-        BusApiFixed.sampleStops.filter {
-            q.isEmpty() || it.name.contains(q) || it.nearSubway.contains(q) || it.routes.any { r -> r.contains(q) }
-        }
-    }
+    var gpsStatus by remember { mutableStateOf("GPS로 가장 가까운 버스 정류장을 찾는 중...") }
+    var userLatLng by remember { mutableStateOf<Pair<Double, Double>?>(null) }
     var selectedStop by remember { mutableStateOf(BusApiFixed.sampleStops.first()) }
 
+    fun applyLocation(lat: Double, lng: Double) {
+        userLatLng = Pair(lat, lng)
+        val out = FloatArray(1)
+        var bestStop = BusApiFixed.sampleStops.first()
+        var bestDist = Float.MAX_VALUE
+        for (st in BusApiFixed.sampleStops) {
+            val c = BUS_STOP_COORDS_MAP[st.id] ?: continue
+            android.location.Location.distanceBetween(lat, lng, c.first, c.second, out)
+            if (out[0] < bestDist) {
+                bestDist = out[0]
+                bestStop = st
+            }
+        }
+        selectedStop = bestStop
+        val distLabel = if (bestDist < 1000f) "${bestDist.toInt()}m" else String.format("%.1fkm", bestDist / 1000f)
+        gpsStatus = "📍 현재 위치 기준 가장 가까운 정류장: ${bestStop.name} ($distLabel)"
+    }
+
+    fun refreshBusGps() {
+        val hasFine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) {
+            gpsStatus = "위치 권한을 허용하면 가까운 정류장을 자동으로 찾습니다."
+            return
+        }
+        gpsStatus = "GPS 위치 확인 중..."
+        val cached = SubwayOverlayService.currentLocationFlow.value
+        if (cached != null) {
+            applyLocation(cached.latitude, cached.longitude)
+        }
+        runCatching {
+            val fused = com.google.android.gms.location.LocationServices.getFusedLocationProviderClient(context)
+            fused.getCurrentLocation(com.google.android.gms.location.Priority.PRIORITY_HIGH_ACCURACY, null)
+                .addOnSuccessListener { loc ->
+                    if (loc != null) applyLocation(loc.latitude, loc.longitude)
+                    else {
+                        fused.lastLocation.addOnSuccessListener { last ->
+                            if (last != null) applyLocation(last.latitude, last.longitude)
+                            else gpsStatus = "GPS 신호를 잡는 중입니다. 잠시 후 다시 눌러주세요."
+                        }
+                    }
+                }
+        }
+    }
+
+    LaunchedEffect(Unit) { refreshBusGps() }
+
+    val stops = remember(query, userLatLng) {
+        val q = query.trim()
+        val filtered = BusApiFixed.sampleStops.filter {
+            q.isEmpty() || it.name.contains(q) || it.nearSubway.contains(q) || it.routes.any { r -> r.contains(q) }
+        }
+        val cur = userLatLng
+        if (cur == null) filtered
+        else {
+            val out = FloatArray(1)
+            filtered.sortedBy { st ->
+                val c = BUS_STOP_COORDS_MAP[st.id]
+                if (c == null) Float.MAX_VALUE
+                else {
+                    android.location.Location.distanceBetween(cur.first, cur.second, c.first, c.second, out)
+                    out[0]
+                }
+            }
+        }
+    }
+
     LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            ElevatedCard(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.padding(12.dp).fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(gpsStatus, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFF10B981), modifier = Modifier.weight(1f))
+                    TextButton(onClick = { refreshBusGps() }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                        Text("재탐색", fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
+                    }
+                }
+            }
+        }
         item {
             OutlinedTextField(
                 value = query,

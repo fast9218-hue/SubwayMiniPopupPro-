@@ -12,6 +12,7 @@ import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
 import android.location.Location
 import android.location.LocationListener
+import android.location.Geocoder
 import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
@@ -68,7 +69,9 @@ import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONArray
 import java.text.SimpleDateFormat
@@ -104,6 +107,26 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
     private var fusedClient: FusedLocationProviderClient? = null
     private var locationManager: LocationManager? = null
     private var stationGeoMap: Map<String, StationGeo> = emptyMap()
+    private val dynamicGeoMap = java.util.concurrent.ConcurrentHashMap<String, StationGeo>()
+
+    private val builtInBusStopGeo: Map<String, StationGeo> = mapOf(
+        "제일시장" to StationGeo(37.459265, 126.673197, 8.5),
+        "미추홀구청" to StationGeo(37.465173, 126.650636, 8.5),
+        "미추홀구청입구" to StationGeo(37.465173, 126.650636, 8.5),
+        "인하대후문" to StationGeo(37.451266, 126.655847, 8.5),
+        "제물포역" to StationGeo(37.466769, 126.656666, 8.5),
+        "주안역북부정류장" to StationGeo(37.465850, 126.679742, 8.5),
+        "부평역(북광장)" to StationGeo(37.489950, 126.724506, 8.5),
+        "명학역" to StationGeo(37.384653, 126.935433, 8.5),
+        "안양역" to StationGeo(37.401592, 126.922874, 8.5),
+        "신도림역(중)" to StationGeo(37.508787, 126.891144, 8.5),
+        "홍대입구역(중)" to StationGeo(37.556790, 126.923708, 8.5),
+        "서울역버스환승센터" to StationGeo(37.555800, 126.972135, 8.5),
+        "강남역·강남역사거리" to StationGeo(37.497990, 127.027912, 8.5),
+        "역삼세무서(가상정류장)" to StationGeo(37.500622, 127.036456, 8.5),
+        "사당역(중)" to StationGeo(37.476538, 126.981544, 8.5),
+        "판교역·낙생육교" to StationGeo(37.394761, 127.112217, 8.5)
+    )
     private var tts: TextToSpeech? = null
     private var ttsReady = false
 
@@ -299,7 +322,51 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
 
     private fun findGeo(stationName: String): StationGeo? {
         val clean = stationName.trim()
-        return stationGeoMap[clean] ?: stationGeoMap[clean.removeSuffix("역")]
+        if (clean.isEmpty()) return null
+        builtInBusStopGeo[clean]?.let { return it }
+        dynamicGeoMap[clean]?.let { return it }
+        stationGeoMap[clean]?.let { return it }
+
+        val noParen = clean.substringBefore("(").trim()
+        val firstPart = noParen.substringBefore("·").trim()
+        val stripped = firstPart
+            .removeSuffix("버스환승센터")
+            .removeSuffix("북부정류장")
+            .removeSuffix("남부정류장")
+            .removeSuffix("정류장")
+            .removeSuffix("입구")
+            .removeSuffix("역")
+            .trim()
+
+        builtInBusStopGeo[noParen]?.let { return it }
+        builtInBusStopGeo[firstPart]?.let { return it }
+        builtInBusStopGeo[stripped]?.let { return it }
+        stationGeoMap[noParen]?.let { return it }
+        stationGeoMap[firstPart]?.let { return it }
+        stationGeoMap[stripped]?.let { return it }
+        dynamicGeoMap[stripped]?.let { return it }
+        return null
+    }
+
+    @Suppress("DEPRECATION")
+    private suspend fun resolveMissingStopsWithGeocoder(trip: MultimodalTrip): Boolean = withContext(Dispatchers.IO) {
+        var resolvedAny = false
+        val geocoder = runCatching { Geocoder(this@SubwayOverlayService, Locale.KOREA) }.getOrNull() ?: return@withContext false
+        for (leg in trip.legs) {
+            for (stop in leg.stopNames) {
+                if (findGeo(stop) != null) continue
+                val query = if (leg is BusLeg) "${leg.region} $stop 정류장" else "$stop 역"
+                runCatching {
+                    val list = geocoder.getFromLocationName(query, 1, 36.8, 126.2, 38.2, 127.7)
+                    val addr = list?.firstOrNull()
+                    if (addr != null) {
+                        dynamicGeoMap[stop.trim()] = StationGeo(addr.latitude, addr.longitude, 8.5)
+                        resolvedAny = true
+                    }
+                }
+            }
+        }
+        resolvedAny
     }
 
     private fun estimateSegmentSeconds(curStop: String, nextStop: String, isExpress: Boolean): Int {
@@ -532,6 +599,15 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                     segmentProgress = matched.progress
                     gpsMatched = true
                     return true
+                }
+
+                // Resolve any custom bus stop coordinates via Geocoder when trip loads
+                LaunchedEffect(trip?.id) {
+                    val t = trip ?: return@LaunchedEffect
+                    val added = resolveMissingStopsWithGeocoder(t)
+                    if (added && !fastPreview && System.currentTimeMillis() >= manualOverrideUntilMs) {
+                        syncToGpsLocation()
+                    }
                 }
 
                 // Auto-sync on every real GPS update (when not in 5-second manual override or fast preview)

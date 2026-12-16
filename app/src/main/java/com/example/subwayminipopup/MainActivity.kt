@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -35,6 +36,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -45,6 +47,20 @@ import com.example.subwayminipopup.bus.BusApiFixed
 import com.example.subwayminipopup.data.*
 import com.example.subwayminipopup.service.SubwayOverlayService
 import com.example.subwayminipopup.ui.LineMapScreen
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 enum class AppTab(val label: String) {
     HOME("홈·내경로"),
@@ -62,8 +78,26 @@ data class AppPermissionStatus(
     val allGranted: Boolean get() = hasLocation && hasNotification && hasOverlay
 }
 
+data class RealtimeTrainArrival(
+    val lineName: String,
+    val lineColorHex: String,
+    val updnLine: String,
+    val destHeading: String,
+    val arrivalMsg: String,
+    val currentPos: String,
+    val arrivalSeconds: Int,
+    val isExpress: Boolean
+)
+
+data class StationRealtimeState(
+    val isLoading: Boolean = true,
+    val trains: List<RealtimeTrainArrival> = emptyList(),
+    val errorMsg: String? = null
+)
+
 private const val PREF_TRIPS = "smp_pro_trips"
-private const val KEY_LAST_TRAIN_HUBS = "last_train_hubs_v1"
+private const val KEY_REALTIME_HUBS = "last_train_hubs_v1"
+private const val KEY_SUBWAY_API_KEY = "subway_api_key"
 private val DEFAULT_HUB_STATIONS = listOf("제물포", "구로", "명학", "강남")
 private val POPULAR_HUB_SUGGESTIONS = listOf(
     "제물포", "구로", "명학", "강남", "주안", "부평", "신도림", "서울역", "홍대입구", "사당", "영등포", "안양"
@@ -71,7 +105,7 @@ private val POPULAR_HUB_SUGGESTIONS = listOf(
 
 private fun loadHubStations(context: Context): List<String> = runCatching {
     val raw = context.getSharedPreferences(PREF_TRIPS, Context.MODE_PRIVATE)
-        .getString(KEY_LAST_TRAIN_HUBS, null)
+        .getString(KEY_REALTIME_HUBS, null)
     if (raw.isNullOrBlank()) DEFAULT_HUB_STATIONS
     else raw.split("|").map { it.trim() }.filter { it.isNotEmpty() }.distinct().ifEmpty { DEFAULT_HUB_STATIONS }
 }.getOrDefault(DEFAULT_HUB_STATIONS)
@@ -80,9 +114,146 @@ private fun saveHubStations(context: Context, hubs: List<String>) {
     runCatching {
         context.getSharedPreferences(PREF_TRIPS, Context.MODE_PRIVATE)
             .edit()
-            .putString(KEY_LAST_TRAIN_HUBS, hubs.distinct().joinToString("|"))
+            .putString(KEY_REALTIME_HUBS, hubs.distinct().joinToString("|"))
             .apply()
     }
+}
+
+private fun subwayIdToMeta(subwayId: String): Pair<String, String> = when (subwayId) {
+    "1001" -> Pair("1호선", "#0052A4")
+    "1002" -> Pair("2호선", "#00A84D")
+    "1003" -> Pair("3호선", "#EF7C1C")
+    "1004" -> Pair("4호선", "#00A5DE")
+    "1005" -> Pair("5호선", "#996CAC")
+    "1006" -> Pair("6호선", "#CD7C2F")
+    "1007" -> Pair("7호선", "#747F00")
+    "1008" -> Pair("8호선", "#E6186C")
+    "1009" -> Pair("9호선", "#BDB092")
+    "1063" -> Pair("경의중앙", "#77C4A3")
+    "1065" -> Pair("공항철도", "#0090D2")
+    "1067" -> Pair("경춘선", "#0C8E72")
+    "1075" -> Pair("수인분당", "#F5A200")
+    "1077" -> Pair("신분당선", "#D4003B")
+    "1092" -> Pair("우이신설", "#B0CE18")
+    "1093" -> Pair("서해선", "#81A914")
+    "1081" -> Pair("경강선", "#003DA5")
+    "1032" -> Pair("GTX-A", "#9A6292")
+    else -> Pair("지하철", "#3B82F6")
+}
+
+private fun parseArrivalJson(body: String): List<RealtimeTrainArrival>? = runCatching {
+    val root = JSONObject(body)
+    val arr = root.optJSONArray("realtimeArrivalList") ?: return@runCatching null
+    val out = ArrayList<RealtimeTrainArrival>()
+    for (i in 0 until arr.length()) {
+        val o = arr.optJSONObject(i) ?: continue
+        val subwayId = o.optString("subwayId", "")
+        val (lineName, colorHex) = subwayIdToMeta(subwayId)
+        val updn = o.optString("updnLine", "")
+        val trainLineNm = o.optString("trainLineNm", "")
+        val heading = trainLineNm.substringBefore(" -").trim().ifBlank { updn.ifBlank { "열차" } }
+        val arvlMsg2 = o.optString("arvlMsg2", "").trim()
+        val arvlMsg3 = o.optString("arvlMsg3", "").trim()
+        val secs = o.optString("barvlDt", "0").toIntOrNull() ?: 0
+        val status = o.optString("btrainSttus", "")
+        val isExp = status.contains("급행") || status.contains("특급") || trainLineNm.contains("급행")
+        val shortMsg = when {
+            arvlMsg2.contains("진입") -> "곧 진입"
+            arvlMsg2.contains("도착") && !arvlMsg2.contains("전역") -> "도착"
+            arvlMsg2.contains("전역 도착") -> "전역 도착"
+            arvlMsg2.contains("전역 진입") -> "전역 진입"
+            arvlMsg2.contains("전역 출발") -> "전역 출발"
+            secs >= 60 -> {
+                val m = secs / 60
+                val s = secs % 60
+                if (s >= 10) "${m}분 ${s}초" else "${m}분 후"
+            }
+            secs in 1..59 -> "${secs}초 후"
+            arvlMsg2.isNotBlank() -> arvlMsg2.replace("[", "").replace("]", "")
+            else -> "운행 중"
+        }
+        out.add(
+            RealtimeTrainArrival(
+                lineName = lineName,
+                lineColorHex = colorHex,
+                updnLine = updn,
+                destHeading = heading,
+                arrivalMsg = shortMsg,
+                currentPos = arvlMsg3,
+                arrivalSeconds = secs,
+                isExpress = isExp
+            )
+        )
+    }
+    out.sortedBy {
+        when {
+            it.arrivalMsg.contains("도착") || it.arrivalMsg.contains("진입") -> 0
+            it.arrivalSeconds > 0 -> it.arrivalSeconds
+            else -> 99999
+        }
+    }
+}.getOrNull()
+
+private suspend fun fetchRealtimeSubwayArrivals(
+    stationName: String,
+    customKey: String
+): StationRealtimeState = withContext(Dispatchers.IO) {
+    val cleanName = stationName.trim().removeSuffix("역")
+    if (cleanName.isEmpty()) {
+        return@withContext StationRealtimeState(isLoading = false, errorMsg = "역 이름 없음")
+    }
+    val encodedStation = runCatching { URLEncoder.encode(cleanName, "UTF-8") }.getOrDefault(cleanName)
+
+    fun requestOnce(apiKey: String, limit: Int): Pair<List<RealtimeTrainArrival>?, String?> {
+        val urlStr = "http://swopenapi.seoul.go.kr/api/subway/$apiKey/json/realtimeStationArrival/0/$limit/$encodedStation"
+        return runCatching {
+            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 5000
+                readTimeout = 5000
+                requestMethod = "GET"
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
+            conn.disconnect()
+            if (code !in 200..299) return@runCatching Pair(null, "HTTP $code")
+            val parsed = parseArrivalJson(body)
+            if (parsed != null) Pair(parsed, null)
+            else {
+                val msg = runCatching {
+                    val j = JSONObject(body)
+                    j.optString("message", j.optJSONObject("errorMessage")?.optString("message", "") ?: "")
+                }.getOrDefault("")
+                Pair(emptyList(), msg.ifBlank { "운행 정보 없음" })
+            }
+        }.getOrElse { e ->
+            Pair(null, e.message ?: "네트워크 오류")
+        }
+    }
+
+    val trimmedKey = customKey.trim()
+    if (trimmedKey.isNotEmpty()) {
+        val encodedKey = runCatching { URLEncoder.encode(trimmedKey, "UTF-8") }.getOrDefault(trimmedKey)
+        val (list, err) = requestOnce(encodedKey, 15)
+        if (!list.isNullOrEmpty()) {
+            return@withContext StationRealtimeState(isLoading = false, trains = list, errorMsg = null)
+        }
+        // Fallback to sample key if personal key is a bus key or invalid
+        if (err != null) {
+            val (sList, sErr) = requestOnce("sample", 5)
+            if (!sList.isNullOrEmpty()) {
+                return@withContext StationRealtimeState(isLoading = false, trains = sList, errorMsg = null)
+            }
+            return@withContext StationRealtimeState(isLoading = false, trains = emptyList(), errorMsg = sErr ?: err)
+        }
+    }
+
+    val (sampleList, sampleErr) = requestOnce("sample", 5)
+    StationRealtimeState(
+        isLoading = false,
+        trains = sampleList.orEmpty(),
+        errorMsg = if (sampleList.isNullOrEmpty()) (sampleErr ?: "도착 예정 열차 없음") else null
+    )
 }
 
 private fun planSmartRoute(
@@ -433,6 +604,7 @@ fun HomeTabContent(
     onOpenMap: () -> Unit,
     onOpenCustomBuilder: () -> Unit
 ) {
+    val context = LocalContext.current
     val keyboard = LocalSoftwareKeyboardController.current
     val activeTrip = savedTrips.firstOrNull { it.id == selectedTripId } ?: savedTrips.firstOrNull()
 
@@ -456,10 +628,32 @@ fun HomeTabContent(
         quickStatus = if (found == null) "입력한 출발/도착 경로를 찾지 못했습니다. 아래 추천 역을 눌러보세요." else null
     }
 
-    // Last-train hub card dialogs
+    // Real-time arrival state for selected hub stations (auto-refreshes every 30s)
+    var refreshNonce by remember { mutableStateOf(0) }
+    var lastUpdatedLabel by remember { mutableStateOf("불러오는 중...") }
+    var realtimeMap by remember { mutableStateOf<Map<String, StationRealtimeState>>(emptyMap()) }
     var detailHubName by remember { mutableStateOf<String?>(null) }
     var showHubPicker by remember { mutableStateOf(false) }
     var replaceTargetHub by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(hubStations, refreshNonce) {
+        val customKey = context.getSharedPreferences(PREF_TRIPS, Context.MODE_PRIVATE)
+            .getString(KEY_SUBWAY_API_KEY, "") ?: ""
+        val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.KOREA)
+        while (isActive) {
+            realtimeMap = hubStations.associateWith { st ->
+                realtimeMap[st]?.copy(isLoading = true) ?: StationRealtimeState(isLoading = true)
+            }
+            val fetched = coroutineScope {
+                hubStations.map { st ->
+                    async { st to fetchRealtimeSubwayArrivals(st, customKey) }
+                }.awaitAll().toMap()
+            }
+            realtimeMap = fetched
+            lastUpdatedLabel = "${timeFmt.format(Date())} 기준 · 30초마다 자동 갱신"
+            delay(30_000L)
+        }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
@@ -760,7 +954,7 @@ fun HomeTabContent(
             }
         }
 
-        // Customizable & Clickable Last-Train Guard Card
+        // Live Real-Time Subway Arrival Card (Customizable & Clickable)
         item {
             ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -771,35 +965,44 @@ fun HomeTabContent(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                "주요 환승역 막차 가드 (${hubStations.size}개 선택됨)",
+                                "🚇 실시간 지하철 도착시간 (${hubStations.size}개 역)",
                                 fontWeight = FontWeight.ExtraBold,
                                 fontSize = 14.sp
                             )
                             Text(
-                                "역을 누르면 상·하행 막차 확인 및 역 변경·경로 검색이 가능합니다.",
+                                lastUpdatedLabel,
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        FilledTonalButton(
-                            onClick = {
-                                replaceTargetHub = null
-                                showHubPicker = true
-                            },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                        ) {
-                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(15.dp))
-                            Spacer(Modifier.width(2.dp))
-                            Text("역 추가", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            IconButton(
+                                onClick = { refreshNonce++ },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = "새로고침", modifier = Modifier.size(18.dp))
+                            }
+                            FilledTonalButton(
+                                onClick = {
+                                    replaceTargetHub = null
+                                    showHubPicker = true
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(2.dp))
+                                Text("역 추가", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
 
                     hubStations.chunked(2).forEach { pair ->
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             pair.forEach { name ->
-                                HubLastTrainTile(
+                                val stState = realtimeMap[name] ?: StationRealtimeState(isLoading = true)
+                                RealtimeArrivalTile(
                                     name = name,
-                                    time = repo?.getLastTrain(name) ?: "23:50",
+                                    state = stState,
                                     onClick = { detailHubName = name },
                                     modifier = Modifier.weight(1f)
                                 )
@@ -814,51 +1017,96 @@ fun HomeTabContent(
         }
     }
 
-    // Detail dialog when clicking a Last-Train Hub tile
+    // Detail dialog when clicking a Real-Time Arrival tile
     val activeHub = detailHubName
     if (activeHub != null) {
-        val lineEntries = remember(activeHub, repo) {
-            repo?.stationsByName?.get(activeHub).orEmpty()
-        }
+        val stState = realtimeMap[activeHub] ?: StationRealtimeState(isLoading = false)
         AlertDialog(
             onDismissRequest = { detailHubName = null },
             title = {
-                Text("${activeHub}역 막차 · 빠른 실행", fontWeight = FontWeight.ExtraBold, fontSize = 17.sp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("${activeHub}역 실시간 도착", fontWeight = FontWeight.ExtraBold, fontSize = 17.sp)
+                    IconButton(onClick = { refreshNonce++ }, modifier = Modifier.size(32.dp)) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "새로고침", modifier = Modifier.size(18.dp))
+                    }
+                }
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (lineEntries.isEmpty()) {
-                        Text("기본 막차 시간: ${repo?.getLastTrain(activeHub) ?: "23:50"}", fontSize = 13.sp)
+                    if (stState.isLoading && stState.trains.isEmpty()) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text("실시간 열차 위치를 불러오는 중...", fontSize = 13.sp)
+                        }
+                    } else if (stState.trains.isEmpty()) {
+                        Text(
+                            stState.errorMsg ?: "현재 도착 예정 열차 정보가 없습니다.",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     } else {
-                        lineEntries.forEach { st ->
-                            val dirMap = repo?.lastTrains?.get(st.id)
-                            val upTime = dirMap?.get("+")
-                            val downTime = dirMap?.get("-")
-                            val labelText = when {
-                                upTime != null && downTime != null -> "상행/내선 $upTime · 하행/외선 $downTime"
-                                upTime != null -> "막차 $upTime"
-                                downTime != null -> "막차 $downTime"
-                                else -> "기본 막차 23:50 (실데이터 미제공)"
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(10.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 240.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            items(stState.trains) { tr ->
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(parseColorSafe(st.colorHex))
-                                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                                    Row(
+                                        modifier = Modifier.padding(10.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text(st.line, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(5.dp))
+                                                        .background(parseColorSafe(tr.lineColorHex))
+                                                        .padding(horizontal = 6.dp, vertical = 1.dp)
+                                                ) {
+                                                    Text(tr.lineName, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                                }
+                                                if (tr.isExpress) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(5.dp))
+                                                            .background(Color(0xFFF59E0B))
+                                                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                                                    ) {
+                                                        Text("급행", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                                                    }
+                                                }
+                                                Text(
+                                                    tr.destHeading,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 12.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            if (tr.currentPos.isNotBlank()) {
+                                                Text(
+                                                    "${tr.updnLine} · 현재 ${tr.currentPos}",
+                                                    fontSize = 11.sp,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            tr.arrivalMsg,
+                                            color = if (tr.arrivalMsg.contains("도착") || tr.arrivalMsg.contains("진입")) Color(0xFF10B981) else Color(0xFF3B82F6),
+                                            fontWeight = FontWeight.ExtraBold,
+                                            fontSize = 13.sp
+                                        )
                                     }
-                                    Text(labelText, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                                 }
                             }
                         }
@@ -922,7 +1170,7 @@ fun HomeTabContent(
         )
     }
 
-    // Station picker dialog for adding or replacing a Last-Train Hub
+    // Station picker dialog for adding or replacing a Real-Time Arrival Hub
     if (showHubPicker) {
         var stationQuery by remember { mutableStateOf("") }
         val allNames = remember(repo) {
@@ -940,7 +1188,7 @@ fun HomeTabContent(
             },
             title = {
                 Text(
-                    text = if (replaceTargetHub != null) "'${replaceTargetHub}역'을 어떤 역으로 바꿀까요?" else "막차 카드에 추가할 역 선택",
+                    text = if (replaceTargetHub != null) "'${replaceTargetHub}역'을 어떤 역으로 바꿀까요?" else "실시간 도착 카드에 추가할 역 선택",
                     fontWeight = FontWeight.ExtraBold,
                     fontSize = 16.sp
                 )
@@ -961,7 +1209,6 @@ fun HomeTabContent(
                     ) {
                         items(filteredNames) { stName ->
                             val lines = repo?.stationsByName?.get(stName)?.joinToString("·") { it.line } ?: ""
-                            val lt = repo?.getLastTrain(stName) ?: "23:50"
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
                                 color = MaterialTheme.colorScheme.surfaceVariant,
@@ -990,7 +1237,7 @@ fun HomeTabContent(
                                             Text(lines, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
                                     }
-                                    Text(lt, color = Color(0xFFF43F5E), fontWeight = FontWeight.ExtraBold, fontSize = 13.sp)
+                                    Text("선택", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                                 }
                             }
                         }
@@ -1010,12 +1257,14 @@ fun HomeTabContent(
 }
 
 @Composable
-fun HubLastTrainTile(
+fun RealtimeArrivalTile(
     name: String,
-    time: String,
+    state: StationRealtimeState,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val first = state.trains.firstOrNull()
+    val second = state.trains.drop(1).firstOrNull()
     Surface(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
@@ -1024,13 +1273,79 @@ fun HubLastTrainTile(
         color = MaterialTheme.colorScheme.surfaceVariant,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.22f))
     ) {
-        Row(
-            modifier = Modifier.padding(12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Text("${name}역", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-            Text(time, color = Color(0xFFF43F5E), fontWeight = FontWeight.ExtraBold, fontSize = 13.sp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "${name}역",
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(
+                            when {
+                                state.isLoading -> Color(0xFFF59E0B)
+                                first != null -> Color(0xFF10B981)
+                                else -> Color(0xFF64748B)
+                            }
+                        )
+                )
+            }
+            if (state.isLoading && first == null) {
+                Text("도착 정보 조회 중...", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else if (first != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = (if (first.isExpress) "⚡" else "") + first.destHeading,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (first.isExpress) Color(0xFFF59E0B) else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = first.arrivalMsg,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = if (first.arrivalMsg.contains("도착") || first.arrivalMsg.contains("진입")) Color(0xFF10B981) else Color(0xFF3B82F6),
+                        maxLines = 1
+                    )
+                }
+                if (second != null) {
+                    Text(
+                        text = "${second.destHeading} · ${second.arrivalMsg}",
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            } else {
+                Text(
+                    text = state.errorMsg ?: "도착 정보 없음",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }
@@ -1631,6 +1946,7 @@ fun SettingsTabContent(
     val ctx = LocalContext.current
     val sp = remember { ctx.getSharedPreferences(PREF_TRIPS, Context.MODE_PRIVATE) }
     var apiKey by remember { mutableStateOf(sp.getString("bus_api_key", "") ?: "") }
+    var subwayKey by remember { mutableStateOf(sp.getString(KEY_SUBWAY_API_KEY, "") ?: "") }
     var keyDiagnosis by remember {
         mutableStateOf(
             if (apiKey.isNotBlank()) "✓ 저장된 인증키가 적용되어 있습니다. (${BusApiFixed.diagnoseKey(apiKey)})"
@@ -1696,15 +2012,30 @@ fun SettingsTabContent(
                             apiKey = it
                             sp.edit().putString("bus_api_key", it.trim()).apply()
                         },
-                        label = { Text("일반 인증키 (인코딩·디코딩 무관)") },
+                        label = { Text("공공데이터포털 버스 인증키") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = subwayKey,
+                        onValueChange = {
+                            subwayKey = it
+                            sp.edit().putString(KEY_SUBWAY_API_KEY, it.trim()).apply()
+                        },
+                        label = { Text("서울시 지하철 실시간 API 키 (미입력 시 샘플키 자동)") },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true
                     )
                     Button(
                         onClick = {
                             val trimmed = apiKey.trim()
+                            val trimmedSub = subwayKey.trim()
                             apiKey = trimmed
-                            sp.edit().putString("bus_api_key", trimmed).apply()
+                            subwayKey = trimmedSub
+                            sp.edit()
+                                .putString("bus_api_key", trimmed)
+                                .putString(KEY_SUBWAY_API_KEY, trimmedSub)
+                                .apply()
                             keyDiagnosis = if (trimmed.isNotEmpty()) {
                                 "✓ 인증키가 저장되었습니다. " + BusApiFixed.diagnoseKey(trimmed)
                             } else {

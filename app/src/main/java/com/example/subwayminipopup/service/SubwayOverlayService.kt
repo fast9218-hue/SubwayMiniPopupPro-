@@ -59,6 +59,7 @@ import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.example.subwayminipopup.bus.BusApiFixed
 import com.example.subwayminipopup.data.BusLeg
 import com.example.subwayminipopup.data.MultimodalTrip
 import com.example.subwayminipopup.data.PopupSettings
@@ -115,15 +116,16 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
     private var locationManager: LocationManager? = null
     private var stationGeoMap: Map<String, StationGeo> = emptyMap()
     private val dynamicGeoMap = java.util.concurrent.ConcurrentHashMap<String, StationGeo>()
+    private val busStopNodeMap = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
 
     private val builtInBusStopGeo: Map<String, StationGeo> = mapOf(
         "제일시장" to StationGeo(37.459265, 126.673197, 8.5),
         "도화IC" to StationGeo(37.461350, 126.668900, 8.5),
-        "도화1동행정복지센터" to StationGeo(37.461200, 126.669400, 8.5),
-        "도화초·수봉도서관" to StationGeo(37.463100, 126.664800, 8.5),
-        "도화초등학교·수봉도서관" to StationGeo(37.463100, 126.664800, 8.5),
-        "수봉공원·수봉문화회관입구" to StationGeo(37.464850, 126.660900, 8.5),
-        "수봉공원·인천수봉문화회관입구" to StationGeo(37.464850, 126.660900, 8.5),
+        "도화1동행정복지센터" to StationGeo(37.460800, 126.670900, 8.5),
+        "도화초·수봉도서관" to StationGeo(37.464241, 126.665600, 8.5),
+        "도화초등학교·수봉도서관" to StationGeo(37.464241, 126.665600, 8.5),
+        "수봉공원·수봉문화회관입구" to StationGeo(37.466114, 126.662405, 8.5),
+        "수봉공원·인천수봉문화회관입구" to StationGeo(37.466114, 126.662405, 8.5),
         "옛시민회관쉼터" to StationGeo(37.458150, 126.676800, 8.5),
         "시민공원역" to StationGeo(37.457350, 126.680650, 8.5),
         "미추홀구청" to StationGeo(37.465173, 126.650636, 8.5),
@@ -370,11 +372,22 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         runCatching { locationManager?.removeUpdates(legacyListener) }
     }
 
+    private fun normalizeStopKey(name: String): String {
+        return name.trim()
+            .replace(".", "·")
+            .replace(" ", "")
+            .substringBefore("(")
+            .trim()
+    }
+
     private fun findGeo(stationName: String): StationGeo? {
         val clean = stationName.trim()
         if (clean.isEmpty()) return null
-        builtInBusStopGeo[clean]?.let { return it }
+        val normKey = normalizeStopKey(clean)
         dynamicGeoMap[clean]?.let { return it }
+        dynamicGeoMap[normKey]?.let { return it }
+        builtInBusStopGeo[clean]?.let { return it }
+        builtInBusStopGeo[normKey]?.let { return it }
         stationGeoMap[clean]?.let { return it }
 
         val noParen = clean.substringBefore("(").trim()
@@ -446,6 +459,148 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
             }
         }
         resolvedAny
+    }
+
+    private fun defaultCityCodeForRegion(region: String): String = when {
+        region.contains("인천") -> "23"
+        region.contains("서울") -> "11"
+        region.contains("경기") -> "31040"
+        region.contains("부산") -> "21"
+        region.contains("대구") -> "22"
+        region.contains("광주") -> "24"
+        region.contains("대전") -> "25"
+        region.contains("울산") -> "26"
+        else -> "23"
+    }
+
+    private fun stopNamesRoughlyMatch(tagoName: String, targetName: String): Boolean {
+        val a = normalizeStopKey(tagoName).removeSuffix("정류장").removeSuffix("입구").removeSuffix("역")
+        val b = normalizeStopKey(targetName).removeSuffix("정류장").removeSuffix("입구").removeSuffix("역")
+        if (a.isEmpty() || b.isEmpty()) return false
+        return a == b || a.contains(b) || b.contains(a)
+    }
+
+    private suspend fun resolveBusLegsWithTago(
+        trip: MultimodalTrip,
+        loc: Location?
+    ): MultimodalTrip = withContext(Dispatchers.IO) {
+        val busKey = getSharedPreferences("smp_pro_trips", MODE_PRIVATE)
+            .getString("bus_api_key", "")?.trim().orEmpty()
+        if (busKey.isEmpty()) return@withContext trip
+
+        var detectedCityCode = ""
+        if (loc != null) {
+            val nearby = BusApiFixed.fetchNearbyBusStops(busKey, loc.latitude, loc.longitude)
+            for (st in nearby) {
+                if (detectedCityCode.isEmpty() && st.cityCode.isNotBlank()) {
+                    detectedCityCode = st.cityCode
+                }
+                val geo = StationGeo(st.lat, st.lng, 8.5)
+                dynamicGeoMap[st.name] = geo
+                dynamicGeoMap[normalizeStopKey(st.name)] = geo
+                if (st.cityCode.isNotBlank() && st.nodeId.isNotBlank()) {
+                    busStopNodeMap[st.name] = st.cityCode to st.nodeId
+                    busStopNodeMap[normalizeStopKey(st.name)] = st.cityCode to st.nodeId
+                }
+            }
+        }
+
+        var changed = false
+        val updatedLegs = trip.legs.map { leg ->
+            if (leg !is BusLeg) return@map leg
+            val cityCode = detectedCityCode.ifBlank { defaultCityCodeForRegion(leg.region) }
+            val routeStops = BusApiFixed.fetchBusRouteStops(busKey, cityCode, leg.routeNo)
+            if (routeStops.isEmpty()) return@map leg
+
+            for (rs in routeStops) {
+                val geo = StationGeo(rs.lat, rs.lng, 8.5)
+                dynamicGeoMap[rs.name] = geo
+                dynamicGeoMap[normalizeStopKey(rs.name)] = geo
+                if (rs.nodeId.isNotBlank()) {
+                    busStopNodeMap[rs.name] = cityCode to rs.nodeId
+                    busStopNodeMap[normalizeStopKey(rs.name)] = cityCode to rs.nodeId
+                }
+            }
+
+            val startIndices = routeStops.indices.filter { stopNamesRoughlyMatch(routeStops[it].name, leg.boardStopName) }
+            val endIndices = routeStops.indices.filter { stopNamesRoughlyMatch(routeStops[it].name, leg.alightStopName) }
+            var bestPair: Pair<Int, Int>? = null
+            for (sIdx in startIndices) {
+                for (eIdx in endIndices) {
+                    if (eIdx > sIdx) {
+                        val span = eIdx - sIdx
+                        if (bestPair == null || span < (bestPair.second - bestPair.first)) {
+                            bestPair = sIdx to eIdx
+                        }
+                    }
+                }
+            }
+
+            if (bestPair != null && (bestPair.second - bestPair.first) in 1..40) {
+                val sliced = routeStops.subList(bestPair.first, bestPair.second + 1)
+                val newNames = sliced.map { it.name }
+                val newBoardNodeId = sliced.first().nodeId.ifBlank { leg.boardStopId }
+                changed = true
+                leg.copy(
+                    stops = newNames,
+                    boardStopId = newBoardNodeId
+                )
+            } else {
+                val firstBoard = startIndices.firstOrNull()?.let { routeStops[it] }
+                if (firstBoard != null && firstBoard.nodeId.isNotBlank() && firstBoard.nodeId != leg.boardStopId) {
+                    changed = true
+                    leg.copy(boardStopId = firstBoard.nodeId)
+                } else {
+                    leg
+                }
+            }
+        }
+        if (changed) trip.copy(legs = updatedLegs) else trip
+    }
+
+    private suspend fun fetchLiveBusBanner(leg: BusLeg): String = withContext(Dispatchers.IO) {
+        val busKey = getSharedPreferences("smp_pro_trips", MODE_PRIVATE)
+            .getString("bus_api_key", "")?.trim().orEmpty()
+        if (busKey.isEmpty()) {
+            return@withContext "🚌 ${leg.routeNo}번 약 ${leg.nextArrivalMinutes}분 후"
+        }
+
+        val normName = normalizeStopKey(leg.boardStopName)
+        var pair = busStopNodeMap[leg.boardStopName] ?: busStopNodeMap[normName]
+        if (pair == null && leg.boardStopId.isNotBlank() && !leg.boardStopId.startsWith("BS_")) {
+            pair = defaultCityCodeForRegion(leg.region) to leg.boardStopId
+        }
+        if (pair == null) {
+            val g = findGeo(leg.boardStopName)
+            if (g != null) {
+                val nearby = BusApiFixed.fetchNearbyBusStops(busKey, g.lat, g.lng)
+                val matched = nearby.firstOrNull { stopNamesRoughlyMatch(it.name, leg.boardStopName) }
+                    ?: nearby.firstOrNull()
+                if (matched != null && matched.cityCode.isNotBlank() && matched.nodeId.isNotBlank()) {
+                    pair = matched.cityCode to matched.nodeId
+                    busStopNodeMap[leg.boardStopName] = pair
+                    busStopNodeMap[normName] = pair
+                }
+            }
+        }
+
+        if (pair == null) {
+            return@withContext "🚌 ${leg.routeNo}번 약 ${leg.nextArrivalMinutes}분 후"
+        }
+
+        val arrivals = BusApiFixed.fetchTagoArrivals(busKey, pair.first, pair.second, leg.routeNo)
+        if (arrivals.isEmpty()) {
+            return@withContext "🚌 ${leg.routeNo}번 도착정보 대기 · 약 ${leg.nextArrivalMinutes}분"
+        }
+
+        val formatted = arrivals.take(2).joinToString(" · ") { arr ->
+            when {
+                arr.predictSeconds <= 70 -> "곧도착"
+                arr.remainStops > 0 -> "${arr.predictMinutes}분(${arr.remainStops}전)"
+                else -> "${arr.predictMinutes}분"
+            }
+        }
+        "🚌 ${leg.routeNo}번 $formatted"
     }
 
     private fun estimateSegmentSeconds(
@@ -718,8 +873,12 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
 
         trip.legs.forEachIndexed { legIdx, leg ->
             val isSameLeg = legIdx == trip.activeLegIndex
+            val isImmediateNextLeg = legIdx == trip.activeLegIndex + 1
+            val atFinalTransferStop = activeStops.isNotEmpty() && trip.activeStopIndex >= activeStops.lastIndex
             val legSwitchPenalty = when {
                 isSameLeg -> 0f
+                isImmediateNextLeg && atFinalTransferStop -> -140f
+                isImmediateNextLeg && (nearTransferStop || atEndOfActiveLeg) -> -80f
                 nearTransferStop || atEndOfActiveLeg -> 45f
                 activeLeg is BusLeg && legIdx > trip.activeLegIndex && minDistToActiveLeg <= 900f -> 900f
                 else -> 550f
@@ -933,16 +1092,35 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                     return true
                 }
 
-                // Expand known intermediate bus stops (e.g. 33번 제물포역↔제일시장) & resolve custom stop GPS coords
+                var tagoReadyTick by remember { mutableStateOf(0) }
+
+                // Expand known bus stops, fetch live TAGO route stops + GPS coords, & fallback to Geocoder
                 LaunchedEffect(trip?.id) {
+                    fastPreview = false
+                    isAutoRunning = true
                     val rawTrip = trip ?: return@LaunchedEffect
                     val expandedTrip = expandKnownBusStops(rawTrip)
                     val expandedChanged = expandedTrip !== rawTrip
                     if (expandedChanged) {
                         activeTripFlow.value = expandedTrip
                     }
-                    val added = resolveMissingStopsWithGeocoder(expandedTrip)
-                    if ((expandedChanged || added) && !fastPreview && System.currentTimeMillis() >= manualOverrideUntilMs) {
+                    val tagoTrip = resolveBusLegsWithTago(expandedTrip, currentLocationFlow.value)
+                    val tagoChanged = tagoTrip !== expandedTrip
+                    if (tagoChanged) {
+                        val latest = activeTripFlow.value
+                        if (latest != null && latest.id == tagoTrip.id) {
+                            activeTripFlow.value = tagoTrip.copy(
+                                activeLegIndex = latest.activeLegIndex.coerceIn(0, tagoTrip.legs.lastIndex),
+                                activeStopIndex = latest.activeStopIndex.coerceIn(
+                                    0,
+                                    (tagoTrip.legs.getOrNull(latest.activeLegIndex)?.stopNames?.lastIndex ?: 0).coerceAtLeast(0)
+                                )
+                            )
+                        }
+                    }
+                    val added = resolveMissingStopsWithGeocoder(tagoTrip)
+                    tagoReadyTick++
+                    if ((expandedChanged || tagoChanged || added) && !fastPreview && System.currentTimeMillis() >= manualOverrideUntilMs) {
                         syncToGpsLocation()
                     }
                 }
@@ -1033,7 +1211,15 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
 
                 // Smooth 1-stop progress interpolation & tunnel dead-reckoning
                 LaunchedEffect(trip?.id, trip?.activeLegIndex, trip?.activeStopIndex, isAutoRunning, fastPreview, segmentTotalSec) {
-                    if (!isAutoRunning || !hasNextInLeg) return@LaunchedEffect
+                    if (!isAutoRunning) return@LaunchedEffect
+                    if (!hasNextInLeg) {
+                        if (trip?.nextLeg != null && fastPreview) {
+                            delay(1200L)
+                            val moved = advanceStop(1)
+                            segmentProgress = if (moved) 0f else 1f
+                        }
+                        return@LaunchedEffect
+                    }
                     val stepMs = 250L
                     val stepDelta = stepMs.toFloat() / (segmentTotalSec * 1000f)
                     while (isAutoRunning && segmentProgress < 1f) {
@@ -1080,7 +1266,7 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                 // Live directional arrival banner at boarding / transfer station (refreshes every 25s)
                 var liveBannerText by remember { mutableStateOf<String?>(null) }
                 var liveBannerRefresh by remember { mutableStateOf(0) }
-                LaunchedEffect(trip?.id, trip?.activeLegIndex, curIdx, liveBannerRefresh) {
+                LaunchedEffect(trip?.id, trip?.activeLegIndex, curIdx, liveBannerRefresh, tagoReadyTick) {
                     val t = trip ?: return@LaunchedEffect
                     val curL = t.currentLeg ?: return@LaunchedEffect
                     val nxtL = t.nextLeg
@@ -1089,13 +1275,15 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                             curL is BusLeg && nxtL is SubwayLeg -> {
                                 val subEta = fetchDirectedSubwayBanner(nxtL.fromStation, nxtL)
                                 if (curIdx == 0) {
-                                    "🚌 ${curL.routeNo}번 약 ${curL.nextArrivalMinutes}분 · 🚇 ${nxtL.fromStation}(${nxtL.toStation}방면) $subEta"
+                                    val busEta = fetchLiveBusBanner(curL)
+                                    "$busEta · 🚇 ${nxtL.fromStation}(${nxtL.toStation}방면) $subEta"
                                 } else {
                                     "🔄 환승 ${nxtL.fromStation}(${nxtL.toStation}방면) · $subEta"
                                 }
                             }
                             curL is BusLeg -> {
-                                "🚌 ${curL.routeNo}번 ${curL.boardStopName} · 약 ${curL.nextArrivalMinutes}분 후 도착 예정"
+                                val busEta = fetchLiveBusBanner(curL)
+                                "$busEta · ${curL.boardStopName}"
                             }
                             curL is SubwayLeg && curIdx == 0 -> {
                                 val subEta = fetchDirectedSubwayBanner(curL.fromStation, curL)
@@ -1106,7 +1294,8 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                                 "🔄 환승 ${nxtL.fromStation}(${nxtL.toStation}방면) · $subEta"
                             }
                             curL is SubwayLeg && nxtL is BusLeg -> {
-                                "🔄 환승 ${nxtL.boardStopName} · 🚌 ${nxtL.routeNo}번 약 ${nxtL.nextArrivalMinutes}분 후"
+                                val busEta = fetchLiveBusBanner(nxtL)
+                                "🔄 환승 ${nxtL.boardStopName} · $busEta"
                             }
                             curL is SubwayLeg -> {
                                 val subEta = fetchDirectedSubwayBanner(curName, curL)
@@ -1273,7 +1462,15 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(Color.White.copy(alpha = 0.08f))
-                                .clickable { liveBannerRefresh++ }
+                                .clickable {
+                                    if (!hasNextInLeg && trip?.nextLeg != null) {
+                                        if (advanceStop(1)) {
+                                            segmentProgress = 0.05f
+                                        }
+                                    } else {
+                                        liveBannerRefresh++
+                                    }
+                                }
                                 .padding(horizontal = 8.dp, vertical = 5.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically

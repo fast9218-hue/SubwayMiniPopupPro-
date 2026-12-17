@@ -98,6 +98,7 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         val settingsFlow = MutableStateFlow(PopupSettings())
         val currentLocationFlow = MutableStateFlow<Location?>(null)
         val lastGpsFixMsFlow = MutableStateFlow(0L)
+        val lastMovedMsFlow = MutableStateFlow(0L)
         val liveSpeedMpsFlow = MutableStateFlow<Float?>(null)
     }
 
@@ -166,17 +167,39 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         override fun onProviderDisabled(provider: String) {}
     }
 
+    private var movementAnchorLoc: Location? = null
+
     private fun onFreshLocation(loc: Location) {
+        val now = System.currentTimeMillis()
         val prev = currentLocationFlow.value
         // Ignore stale or wildly inaccurate fixes (>1200m) if we already have a recent accurate fix
-        if (prev != null && loc.accuracy > 1200f && (System.currentTimeMillis() - lastGpsFixMsFlow.value) < 30_000L) {
+        if (prev != null && loc.accuracy > 1200f && (now - lastGpsFixMsFlow.value) < 30_000L) {
             return
         }
+        val anchor = movementAnchorLoc
+        if (anchor == null) {
+            movementAnchorLoc = loc
+        } else {
+            val movedDist = anchor.distanceTo(loc)
+            val threshold = maxOf(15f, loc.accuracy * 0.6f)
+            if (movedDist >= threshold) {
+                movementAnchorLoc = loc
+                lastMovedMsFlow.value = now
+            }
+        }
         currentLocationFlow.value = loc
-        lastGpsFixMsFlow.value = System.currentTimeMillis()
-        if (loc.hasSpeed() && loc.speed in 2.5f..36.0f && loc.accuracy <= 65f) {
-            val prevSpd = liveSpeedMpsFlow.value
-            liveSpeedMpsFlow.value = if (prevSpd == null) loc.speed else (prevSpd * 0.7f + loc.speed * 0.3f)
+        lastGpsFixMsFlow.value = now
+        if (loc.hasSpeed() && loc.accuracy <= 65f) {
+            when {
+                loc.speed in 2.0f..36.0f -> {
+                    val prevSpd = liveSpeedMpsFlow.value
+                    liveSpeedMpsFlow.value = if (prevSpd == null || prevSpd < 1.5f) loc.speed else (prevSpd * 0.7f + loc.speed * 0.3f)
+                    lastMovedMsFlow.value = now
+                }
+                loc.speed < 1.2f -> {
+                    liveSpeedMpsFlow.value = 0f
+                }
+            }
         }
     }
 
@@ -1057,6 +1080,7 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                 val settings by settingsFlow.collectAsState()
                 val currentLocation by currentLocationFlow.collectAsState()
                 val lastGpsFixMs by lastGpsFixMsFlow.collectAsState()
+                val lastMovedMs by lastMovedMsFlow.collectAsState()
                 val liveSpeedMps by liveSpeedMpsFlow.collectAsState()
 
                 var expanded by remember { mutableStateOf(false) }
@@ -1209,7 +1233,7 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                     }
                 }
 
-                // Smooth 1-stop progress interpolation & tunnel dead-reckoning
+                // Smooth 1-stop progress interpolation ONLY when actually moving (or in fastPreview / subway tunnel)
                 LaunchedEffect(trip?.id, trip?.activeLegIndex, trip?.activeStopIndex, isAutoRunning, fastPreview, segmentTotalSec) {
                     if (!isAutoRunning) return@LaunchedEffect
                     if (!hasNextInLeg) {
@@ -1224,12 +1248,31 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                     val stepDelta = stepMs.toFloat() / (segmentTotalSec * 1000f)
                     while (isAutoRunning && segmentProgress < 1f) {
                         delay(stepMs)
-                        val gpsFresh = !fastPreview && gpsMatched && (System.currentTimeMillis() - lastGpsFixMs) < 3500L && manualOverrideUntilMs <= 0L
-                        // When GPS is freshly updating every 1.5s, advance gently between fixes; in tunnels or fast preview, advance at full pace
-                        val factor = if (gpsFresh) 0.45f else 1.0f
-                        segmentProgress = (segmentProgress + stepDelta * factor).coerceAtMost(1f)
+                        if (fastPreview) {
+                            segmentProgress = (segmentProgress + stepDelta).coerceAtMost(1f)
+                            continue
+                        }
+                        // Real GPS mode: do NOT move the bar while stationary (e.g. at home or stopped at a red light)
+                        if (manualOverrideUntilMs > 0L) continue
+                        val now = System.currentTimeMillis()
+                        val spd = liveSpeedMpsFlow.value ?: 0f
+                        val recentlyMoved = (now - lastMovedMsFlow.value) < 12_000L
+                        val isMoving = spd >= 1.8f || recentlyMoved
+                        if (!isMoving) continue
+
+                        val gpsAgeMs = now - lastGpsFixMsFlow.value
+                        val isSubwayTunnel = leg is SubwayLeg && gpsAgeMs > 8_000L && (now - lastMovedMsFlow.value) < 150_000L
+                        val factor = when {
+                            isSubwayTunnel -> 0.85f
+                            gpsAgeMs < 5_000L -> 0.35f
+                            else -> 0f
+                        }
+                        if (factor > 0f) {
+                            val maxCap = if (leg is BusLeg) 0.96f else 1f
+                            segmentProgress = (segmentProgress + stepDelta * factor).coerceAtMost(maxCap)
+                        }
                     }
-                    if (isAutoRunning && segmentProgress >= 1f) {
+                    if (isAutoRunning && segmentProgress >= 1f && (fastPreview || leg is SubwayLeg)) {
                         delay(450L)
                         val moved = advanceStop(1)
                         segmentProgress = if (moved) 0f else 1f

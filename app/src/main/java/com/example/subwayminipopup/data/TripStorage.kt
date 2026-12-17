@@ -11,21 +11,21 @@ object TripStorage {
     fun defaultTrips(): List<MultimodalTrip> = listOf(
         MultimodalTrip(
             id = "custom_jeil_myeonghak",
-            title = "내 출근 (제일시장→명학 급행)",
-            originLabel = "제일시장 (버스)",
+            title = "출근 (제일시장→명학 급행)",
+            originLabel = "제일시장 (버스 33)",
             destLabel = "명학역 (1호선)",
             legs = listOf(
                 BusLeg(
-                    routeNo = "511",
-                    routeId = "R511",
+                    routeNo = "33",
+                    routeId = "R33",
                     region = "인천",
                     boardStopName = "제일시장",
                     boardStopId = "BS_JEIL_MKT",
-                    boardArsId = "37095",
+                    boardArsId = "37329",
                     alightStopName = "제물포역",
-                    stops = listOf("제일시장", "제물포역"),
+                    stops = listOf("제일시장", "도화1동행정복지센터", "도화초·수봉도서관", "수봉공원·수봉문화회관입구", "제물포역"),
                     colorHex = "#10B981",
-                    estimatedMinutes = 6,
+                    estimatedMinutes = 8,
                     nextArrivalMinutes = 3
                 ),
                 SubwayLeg(
@@ -56,9 +56,9 @@ object TripStorage {
         ),
         MultimodalTrip(
             id = "custom_myeonghak_jeil",
-            title = "내 퇴근 (명학→제일시장 급행)",
+            title = "퇴근 (명학→제일시장 급행)",
             originLabel = "명학역 (1호선)",
-            destLabel = "제일시장 (버스)",
+            destLabel = "제일시장 (버스 33)",
             legs = listOf(
                 SubwayLeg(
                     line = "1호선(경부)",
@@ -85,16 +85,16 @@ object TripStorage {
                     isExpress = true
                 ),
                 BusLeg(
-                    routeNo = "511",
-                    routeId = "R511",
+                    routeNo = "33",
+                    routeId = "R33",
                     region = "인천",
                     boardStopName = "제물포역",
                     boardStopId = "BS_JEMULPO",
-                    boardArsId = "37070",
+                    boardArsId = "37496",
                     alightStopName = "제일시장",
-                    stops = listOf("제물포역", "제일시장"),
+                    stops = listOf("제물포역", "수봉공원·수봉문화회관입구", "도화초·수봉도서관", "도화IC", "제일시장"),
                     colorHex = "#10B981",
-                    estimatedMinutes = 6,
+                    estimatedMinutes = 8,
                     nextArrivalMinutes = 4
                 )
             )

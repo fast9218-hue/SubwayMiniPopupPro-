@@ -7,7 +7,9 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.media.AudioAttributes
 import android.provider.Settings
+import android.speech.tts.TextToSpeech
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -1994,9 +1996,53 @@ fun SettingsTabContent(
                     Slider(value = settings.opacity, onValueChange = { onUpdate(settings.copy(opacity = it)) }, valueRange = 0.55f..1.0f)
                     Text("팝업 글자 크기: ${(settings.fontScale * 100).toInt()}%", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     Slider(value = settings.fontScale, onValueChange = { onUpdate(settings.copy(fontScale = it)) }, valueRange = 0.85f..1.25f)
+                    var ttsTestStatus by remember { mutableStateOf<String?>(null) }
+                    val testTtsHolder = remember { arrayOfNulls<TextToSpeech>(1) }
+                    DisposableEffect(Unit) {
+                        onDispose {
+                            runCatching { testTtsHolder[0]?.stop(); testTtsHolder[0]?.shutdown() }
+                            testTtsHolder[0] = null
+                        }
+                    }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Text("음성 안내 (TTS)", fontSize = 13.sp, fontWeight = FontWeight.Bold)
                         Switch(checked = settings.ttsEnabled, onCheckedChange = { onUpdate(settings.copy(ttsEnabled = it)) })
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            ttsTestStatus = "음성 엔진 연결 중..."
+                            runCatching { testTtsHolder[0]?.stop(); testTtsHolder[0]?.shutdown() }
+                            testTtsHolder[0] = TextToSpeech(ctx.applicationContext) { status ->
+                                if (status == TextToSpeech.SUCCESS) {
+                                    runCatching {
+                                        val eng = testTtsHolder[0] ?: return@runCatching
+                                        val res = eng.setLanguage(Locale.KOREAN)
+                                        if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                                            eng.setLanguage(Locale.getDefault())
+                                            ttsTestStatus = "⚠ 한국어 음성 데이터가 없어 기본 음성으로 재생합니다."
+                                        } else {
+                                            ttsTestStatus = "✓ 한국어 음성 안내가 정상 작동합니다. (미디어 볼륨 확인)"
+                                        }
+                                        eng.setAudioAttributes(
+                                            AudioAttributes.Builder()
+                                                .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                                .build()
+                                        )
+                                        val p = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f) }
+                                        eng.speak("다음 정류장은 제물포역입니다. 내릴 준비를 하세요.", TextToSpeech.QUEUE_FLUSH, p, "tts_test")
+                                    }
+                                } else {
+                                    ttsTestStatus = "⚠ 휴대폰 TTS 엔진을 찾을 수 없습니다. 설정 > 일반 > 글자 읽어주기에서 삼성/Google TTS를 확인하세요."
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("🔊 음성 안내 테스트 듣기", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                    if (ttsTestStatus != null) {
+                        Text(ttsTestStatus ?: "", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }

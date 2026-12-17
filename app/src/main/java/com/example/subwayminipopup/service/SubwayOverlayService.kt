@@ -21,6 +21,7 @@ import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.media.AudioAttributes
 import android.speech.tts.TextToSpeech
 import android.view.Gravity
 import android.view.MotionEvent
@@ -73,7 +74,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.isActive
 import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -138,6 +144,7 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
     )
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private var pendingTtsMessage: String? = null
 
     private val fusedCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
@@ -228,12 +235,44 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
 
     private fun initTts() {
         runCatching {
-            tts = TextToSpeech(this) { status ->
+            tts = TextToSpeech(applicationContext) { status ->
                 if (status == TextToSpeech.SUCCESS) {
-                    tts?.language = Locale.KOREAN
-                    ttsReady = true
+                    runCatching {
+                        val engine = tts ?: return@runCatching
+                        val res = engine.setLanguage(Locale.KOREAN)
+                        if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                            engine.setLanguage(Locale.getDefault())
+                        }
+                        engine.setSpeechRate(1.0f)
+                        engine.setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build()
+                        )
+                        ttsReady = true
+                        pendingTtsMessage?.let { queued ->
+                            pendingTtsMessage = null
+                            speakKorean(queued)
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    private fun speakKorean(message: String) {
+        if (message.isBlank()) return
+        if (!ttsReady || tts == null) {
+            pendingTtsMessage = message
+            if (tts == null) initTts()
+            return
+        }
+        runCatching {
+            val params = Bundle().apply {
+                putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+            }
+            tts?.speak(message, TextToSpeech.QUEUE_FLUSH, params, "smp_${System.currentTimeMillis()}")
         }
     }
 
@@ -249,10 +288,8 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                 v?.vibrate(VibrationEffect.createWaveform(pattern, -1))
             }
         }
-        if (useTts && ttsReady) {
-            runCatching {
-                tts?.speak(message, TextToSpeech.QUEUE_FLUSH, null, "smp_arrival_alert")
-            }
+        if (useTts) {
+            speakKorean(message)
         }
     }
 
@@ -512,22 +549,190 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
      * in metric coordinates (accounting for cos(lat) longitude scaling) to find the exact
      * active station pair and progress [0f..1f].
      */
+    private fun subwayIdMatchesLine(subwayId: String, legLine: String): Boolean {
+        val clean = legLine.substringBefore("(").trim()
+        val mapped = when (subwayId) {
+            "1001" -> "1호선"
+            "1002" -> "2호선"
+            "1003" -> "3호선"
+            "1004" -> "4호선"
+            "1005" -> "5호선"
+            "1006" -> "6호선"
+            "1007" -> "7호선"
+            "1008" -> "8호선"
+            "1009" -> "9호선"
+            "1063" -> "경의중앙"
+            "1065" -> "공항철도"
+            "1067" -> "경춘선"
+            "1075" -> "수인분당"
+            "1077" -> "신분당"
+            "1092" -> "우이신설"
+            "1093" -> "서해선"
+            "1081" -> "경강선"
+            "1032" -> "GTX-A"
+            else -> ""
+        }
+        return mapped.isEmpty() || clean.contains(mapped) || mapped.contains(clean)
+    }
+
+    private fun isTrainHeadingMyDirection(
+        trainLineNm: String,
+        bstatnNm: String,
+        fromStation: String,
+        targetLeg: SubwayLeg
+    ): Boolean {
+        val upcoming = targetLeg.stations.dropWhile { it.removeSuffix("역") != fromStation.removeSuffix("역") }.drop(1)
+        val checkList = if (upcoming.isNotEmpty()) upcoming else listOf(targetLeg.toStation)
+        // Tier 1: Direct match against upcoming stations in trainLineNm (e.g. "용산급행 - 주안방면")
+        if (checkList.any { st ->
+                val s = st.removeSuffix("역")
+                s.isNotEmpty() && (trainLineNm.contains(s) || bstatnNm.contains(s))
+            }) {
+            return true
+        }
+        // Tier 2: Compass dot-product using stations.json coordinates
+        val gFrom = findGeo(fromStation) ?: return true
+        val gTo = findGeo(checkList.firstOrNull() ?: targetLeg.toStation) ?: findGeo(targetLeg.toStation) ?: return true
+        val myDx = gTo.lng - gFrom.lng
+        val myDy = gTo.lat - gFrom.lat
+
+        val dirPart = trainLineNm.substringAfter("-", "").replace("방면", "").trim()
+        val gTrainDir = (if (dirPart.isNotEmpty()) findGeo(dirPart) else null) ?: findGeo(bstatnNm)
+        if (gTrainDir != null) {
+            val trDx = gTrainDir.lng - gFrom.lng
+            val trDy = gTrainDir.lat - gFrom.lat
+            val dot = myDx * trDx + myDy * trDy
+            return dot > 0.0
+        }
+        return true
+    }
+
+    private suspend fun fetchDirectedSubwayBanner(
+        stationName: String,
+        targetLeg: SubwayLeg
+    ): String = withContext(Dispatchers.IO) {
+        val cleanSt = stationName.trim().removeSuffix("역")
+        val encodedSt = runCatching { URLEncoder.encode(cleanSt, "UTF-8") }.getOrDefault(cleanSt)
+        val customKey = getSharedPreferences("smp_pro_trips", MODE_PRIVATE)
+            .getString("subway_api_key", "")?.trim().orEmpty()
+
+        fun query(apiKey: String, limit: Int): JSONObject? = runCatching {
+            val url = "http://swopenapi.seoul.go.kr/api/subway/$apiKey/json/realtimeStationArrival/0/$limit/$encodedSt"
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 4500
+                readTimeout = 4500
+                requestMethod = "GET"
+            }
+            val code = conn.responseCode
+            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
+            conn.disconnect()
+            if (code in 200..299 && body.contains("realtimeArrivalList")) JSONObject(body) else null
+        }.getOrNull()
+
+        val root = (if (customKey.isNotEmpty()) {
+            val encKey = runCatching { URLEncoder.encode(customKey, "UTF-8") }.getOrDefault(customKey)
+            query(encKey, 15)
+        } else null) ?: query("sample", 5)
+
+        val arr = root?.optJSONArray("realtimeArrivalList")
+            ?: return@withContext "도착 정보 조회 대기 중"
+
+        data class Hit(val label: String, val sec: Int, val isExp: Boolean)
+        val directedHits = ArrayList<Hit>()
+        val fallbackHits = ArrayList<Hit>()
+
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val subwayId = o.optString("subwayId", "")
+            if (!subwayIdMatchesLine(subwayId, targetLeg.line)) continue
+            val trainLineNm = o.optString("trainLineNm", "")
+            val bstatnNm = o.optString("bstatnNm", "")
+            val arvlMsg2 = o.optString("arvlMsg2", "").trim()
+            val secs = o.optString("barvlDt", "0").toIntOrNull() ?: 0
+            val status = o.optString("btrainSttus", "")
+            val isExp = status.contains("급행") || status.contains("특급") || trainLineNm.contains("급행")
+            val heading = trainLineNm.substringBefore(" -").trim().ifBlank { bstatnNm.ifBlank { "열차" } }
+            val shortEta = when {
+                arvlMsg2.contains("진입") -> "진입"
+                arvlMsg2.contains("도착") && !arvlMsg2.contains("전역") -> "도착"
+                arvlMsg2.contains("전역 도착") -> "전역도착"
+                arvlMsg2.contains("전역 진입") -> "전역진입"
+                arvlMsg2.contains("전역 출발") -> "전역출발"
+                secs >= 60 -> "${secs / 60}분"
+                secs in 1..59 -> "${secs}초"
+                arvlMsg2.isNotBlank() -> arvlMsg2.take(8)
+                else -> "운행중"
+            }
+            val sortSec = when {
+                shortEta.contains("도착") || shortEta.contains("진입") -> 0
+                secs > 0 -> secs
+                else -> 99999
+            }
+            val expPrefix = if (isExp) "⚡" else ""
+            val hit = Hit("$expPrefix$heading $shortEta", sortSec, isExp)
+            if (isTrainHeadingMyDirection(trainLineNm, bstatnNm, cleanSt, targetLeg)) {
+                directedHits.add(hit)
+            } else {
+                fallbackHits.add(hit)
+            }
+        }
+
+        val chosen = (if (directedHits.isNotEmpty()) directedHits else fallbackHits)
+            .sortedWith(compareBy<Hit> { if (targetLeg.isExpress && !it.isExp) 1 else 0 }.thenBy { it.sec })
+            .take(2)
+
+        if (chosen.isEmpty()) "도착 예정 열차 없음"
+        else chosen.joinToString(" · ") { it.label }
+    }
+
     private fun matchLocationToTrip(trip: MultimodalTrip, loc: Location): MatchResult? {
         if (stationGeoMap.isEmpty()) return null
         val latMeters = 111_320.0
         val lngMeters = 111_320.0 * cos(Math.toRadians(loc.latitude))
 
-        var bestMatch: MatchResult? = null
         val distOut = FloatArray(1)
+        val activeLeg = trip.legs.getOrNull(trip.activeLegIndex)
+        val activeStops = activeLeg?.stopNames.orEmpty()
+
+        // Check if user is already near the transfer stop (end of current leg)
+        var nearTransferStop = false
+        val transferStopName = activeStops.lastOrNull()
+        if (transferStopName != null) {
+            findGeo(transferStopName)?.let { tg ->
+                Location.distanceBetween(loc.latitude, loc.longitude, tg.lat, tg.lng, distOut)
+                if (distOut[0] <= 260f) nearTransferStop = true
+            }
+        }
+        val atEndOfActiveLeg = activeStops.size >= 2 && trip.activeStopIndex >= activeStops.lastIndex - 1
+
+        // Minimum distance to any stop on the active leg (prevents jumping from Bus Leg 0 to parallel Subway Leg 1)
+        var minDistToActiveLeg = Float.MAX_VALUE
+        for (sName in activeStops) {
+            val g = findGeo(sName) ?: continue
+            Location.distanceBetween(loc.latitude, loc.longitude, g.lat, g.lng, distOut)
+            if (distOut[0] < minDistToActiveLeg) minDistToActiveLeg = distOut[0]
+        }
+
+        var bestMatch: MatchResult? = null
+        var bestScore = Float.MAX_VALUE
 
         trip.legs.forEachIndexed { legIdx, leg ->
+            val isSameLeg = legIdx == trip.activeLegIndex
+            val legSwitchPenalty = when {
+                isSameLeg -> 0f
+                nearTransferStop || atEndOfActiveLeg -> 45f
+                activeLeg is BusLeg && legIdx > trip.activeLegIndex && minDistToActiveLeg <= 900f -> 900f
+                else -> 550f
+            }
+
             val stops = leg.stopNames
             if (stops.size < 2) {
                 stops.firstOrNull()?.let { sName ->
                     val g = findGeo(sName) ?: return@let
                     Location.distanceBetween(loc.latitude, loc.longitude, g.lat, g.lng, distOut)
-                    val curBest = bestMatch
-                    if (curBest == null || distOut[0] < curBest.distanceMeters) {
+                    val score = distOut[0] + legSwitchPenalty
+                    if (score < bestScore) {
+                        bestScore = score
                         bestMatch = MatchResult(legIdx, 0, 0f, distOut[0])
                     }
                 }
@@ -555,18 +760,18 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                     val projY = ay + t * by
                     val perpDist = hypot(px - projX, py - projY).toFloat()
 
-                    // Small tie-breaker bonus for segments closer to the current active leg/stop
-                    val continuityPenalty = if (legIdx == trip.activeLegIndex && abs(i - trip.activeStopIndex) <= 1) 0f else 35f
-                    val scoreDist = perpDist + continuityPenalty
+                    val stopContinuityPenalty = if (isSameLeg && abs(i - trip.activeStopIndex) <= 1) 0f else 35f
+                    val scoreDist = perpDist + stopContinuityPenalty + legSwitchPenalty
 
-                    val curBest = bestMatch
-                    if (curBest == null || scoreDist < curBest.distanceMeters) {
-                        bestMatch = MatchResult(legIdx, i, t.toFloat().coerceIn(0.02f, 0.98f), scoreDist)
+                    if (scoreDist < bestScore) {
+                        bestScore = scoreDist
+                        bestMatch = MatchResult(legIdx, i, t.toFloat().coerceIn(0.02f, 0.98f), perpDist)
                     }
                 } else if (gA != null) {
                     Location.distanceBetween(loc.latitude, loc.longitude, gA.lat, gA.lng, distOut)
-                    val curBest = bestMatch
-                    if (curBest == null || distOut[0] < curBest.distanceMeters) {
+                    val score = distOut[0] + legSwitchPenalty
+                    if (score < bestScore) {
+                        bestScore = score
                         bestMatch = MatchResult(legIdx, i, 0.05f, distOut[0])
                     }
                 }
@@ -789,19 +994,39 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                     else estimateSegmentSeconds(curName, nextName, leg, liveSpeedMps)
                 }
 
-                // Arrival / transfer alert (vibration + optional Korean TTS)
+                // Arrival / transfer alert + stop-by-stop Korean TTS
+                var lastSpokenStopKey by remember { mutableStateOf("") }
                 LaunchedEffect(trip?.id, trip?.activeLegIndex, curIdx, settings.alertBeforeStops, settings.ttsEnabled) {
                     val t = trip ?: return@LaunchedEffect
+                    val isBusLeg = leg is BusLeg
+                    val unit = if (isBusLeg) "정류장" else "역"
+                    val targetRaw = stops.lastOrNull().orEmpty()
+                    val targetClean = if (isBusLeg) targetRaw else targetRaw.removeSuffix("역")
+                    val actionWord = if (t.nextLeg != null) "환승" else "하차"
+
                     if (stops.size >= 2 && remainInLeg in 1..settings.alertBeforeStops) {
-                        val alertKey = "${t.id}_${t.activeLegIndex}_${stops.last()}"
+                        val alertKey = "${t.id}_${t.activeLegIndex}_${targetRaw}"
                         if (lastAlertedKey != alertKey) {
                             lastAlertedKey = alertKey
-                            val targetStop = stops.last().removeSuffix("역")
-                            val actionWord = if (t.nextLeg != null) "환승" else "하차"
+                            lastSpokenStopKey = "${t.id}_${t.activeLegIndex}_$curIdx"
                             triggerArrivalAlert(
-                                "잠시 후 ${targetStop}역에서 ${actionWord}합니다.",
+                                "잠시 후 ${targetClean}${unit}에서 ${actionWord}합니다. 내릴 준비를 하세요.",
                                 settings.ttsEnabled
                             )
+                            return@LaunchedEffect
+                        }
+                    }
+
+                    if (settings.ttsEnabled && stops.size >= 2) {
+                        val stopKey = "${t.id}_${t.activeLegIndex}_$curIdx"
+                        if (lastSpokenStopKey != stopKey) {
+                            lastSpokenStopKey = stopKey
+                            if (remainInLeg == 0) {
+                                speakKorean("${targetClean}${unit}에 도착했습니다. ${actionWord}하세요.")
+                            } else if (hasNextInLeg) {
+                                val nextClean = if (isBusLeg) nextName else nextName.removeSuffix("역")
+                                speakKorean("다음 ${unit}은 ${nextClean}${unit}입니다.")
+                            }
                         }
                     }
                 }
@@ -850,6 +1075,48 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                     segmentProgress >= 0.99f -> "${nextName} 도착!"
                     remainSec >= 60 -> "약 ${remainSec / 60}분 ${remainSec % 60}초"
                     else -> "약 ${remainSec}초"
+                }
+
+                // Live directional arrival banner at boarding / transfer station (refreshes every 25s)
+                var liveBannerText by remember { mutableStateOf<String?>(null) }
+                var liveBannerRefresh by remember { mutableStateOf(0) }
+                LaunchedEffect(trip?.id, trip?.activeLegIndex, curIdx, liveBannerRefresh) {
+                    val t = trip ?: return@LaunchedEffect
+                    val curL = t.currentLeg ?: return@LaunchedEffect
+                    val nxtL = t.nextLeg
+                    while (isActive) {
+                        val text = when {
+                            curL is BusLeg && nxtL is SubwayLeg -> {
+                                val subEta = fetchDirectedSubwayBanner(nxtL.fromStation, nxtL)
+                                if (curIdx == 0) {
+                                    "🚌 ${curL.routeNo}번 약 ${curL.nextArrivalMinutes}분 · 🚇 ${nxtL.fromStation}(${nxtL.toStation}방면) $subEta"
+                                } else {
+                                    "🔄 환승 ${nxtL.fromStation}(${nxtL.toStation}방면) · $subEta"
+                                }
+                            }
+                            curL is BusLeg -> {
+                                "🚌 ${curL.routeNo}번 ${curL.boardStopName} · 약 ${curL.nextArrivalMinutes}분 후 도착 예정"
+                            }
+                            curL is SubwayLeg && curIdx == 0 -> {
+                                val subEta = fetchDirectedSubwayBanner(curL.fromStation, curL)
+                                "🚇 ${curL.fromStation}(${curL.toStation}방면) · $subEta"
+                            }
+                            curL is SubwayLeg && nxtL is SubwayLeg -> {
+                                val subEta = fetchDirectedSubwayBanner(nxtL.fromStation, nxtL)
+                                "🔄 환승 ${nxtL.fromStation}(${nxtL.toStation}방면) · $subEta"
+                            }
+                            curL is SubwayLeg && nxtL is BusLeg -> {
+                                "🔄 환승 ${nxtL.boardStopName} · 🚌 ${nxtL.routeNo}번 약 ${nxtL.nextArrivalMinutes}분 후"
+                            }
+                            curL is SubwayLeg -> {
+                                val subEta = fetchDirectedSubwayBanner(curName, curL)
+                                "🚇 ${curName}(${curL.toStation}방면) · $subEta"
+                            }
+                            else -> null
+                        }
+                        liveBannerText = text
+                        delay(25_000L)
+                    }
                 }
 
                 val legColor = parseHexColor(leg?.colorHex ?: "#2563EB")
@@ -994,6 +1261,38 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                                             else -> Color(0xFF64748B)
                                         }
                                     )
+                            )
+                        }
+                    }
+
+                    // Row 4: Live directional arrival ETA at boarding / transfer stop
+                    val banner = liveBannerText
+                    if (!banner.isNullOrBlank()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color.White.copy(alpha = 0.08f))
+                                .clickable { liveBannerRefresh++ }
+                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = banner,
+                                color = Color(0xFF93C5FD),
+                                fontSize = (10.5f * settings.fontScale).sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "↻",
+                                color = Color(0xFFCBD5E1),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
                             )
                         }
                     }

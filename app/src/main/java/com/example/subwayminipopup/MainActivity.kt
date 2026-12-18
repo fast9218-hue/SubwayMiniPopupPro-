@@ -100,6 +100,8 @@ data class StationRealtimeState(
 private const val PREF_TRIPS = "smp_pro_trips"
 private const val KEY_REALTIME_HUBS = "last_train_hubs_v1"
 private const val KEY_SUBWAY_API_KEY = "subway_api_key"
+private const val DEFAULT_BUS_API_KEY = "44f23dddebf40a941542b97fcc3a4ebecc9a8f413dc7bc74c019e1fe732399b3"
+private const val DEFAULT_SUBWAY_API_KEY = "4c417753516661733433764f416444"
 private val DEFAULT_HUB_STATIONS = listOf("제물포", "구로", "명학", "강남")
 private val POPULAR_HUB_SUGGESTIONS = listOf(
     "제물포", "구로", "명학", "강남", "주안", "부평", "신도림", "서울역", "홍대입구", "사당", "영등포", "안양"
@@ -639,8 +641,8 @@ fun HomeTabContent(
     var replaceTargetHub by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(hubStations, refreshNonce) {
-        val customKey = context.getSharedPreferences(PREF_TRIPS, Context.MODE_PRIVATE)
-            .getString(KEY_SUBWAY_API_KEY, "") ?: ""
+        val customKey = (context.getSharedPreferences(PREF_TRIPS, Context.MODE_PRIVATE)
+            .getString(KEY_SUBWAY_API_KEY, "") ?: "").ifBlank { DEFAULT_SUBWAY_API_KEY }
         val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.KOREA)
         while (isActive) {
             realtimeMap = hubStations.associateWith { st ->
@@ -1962,8 +1964,8 @@ fun SettingsTabContent(
 ) {
     val ctx = LocalContext.current
     val sp = remember { ctx.getSharedPreferences(PREF_TRIPS, Context.MODE_PRIVATE) }
-    var apiKey by remember { mutableStateOf(sp.getString("bus_api_key", "") ?: "") }
-    var subwayKey by remember { mutableStateOf(sp.getString(KEY_SUBWAY_API_KEY, "") ?: "") }
+    var apiKey by remember { mutableStateOf((sp.getString("bus_api_key", "") ?: "").ifBlank { DEFAULT_BUS_API_KEY }) }
+    var subwayKey by remember { mutableStateOf((sp.getString(KEY_SUBWAY_API_KEY, "") ?: "").ifBlank { DEFAULT_SUBWAY_API_KEY }) }
     var keyDiagnosis by remember {
         mutableStateOf(
             if (apiKey.isNotBlank()) "✓ 저장된 인증키가 적용되어 있습니다. (${BusApiFixed.diagnoseKey(apiKey)})"
@@ -2022,6 +2024,54 @@ fun SettingsTabContent(
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Text("음성 안내 (TTS)", fontSize = 13.sp, fontWeight = FontWeight.Bold)
                         Switch(checked = settings.ttsEnabled, onCheckedChange = { onUpdate(settings.copy(ttsEnabled = it)) })
+                    }
+                    if (settings.ttsEnabled) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("음성 안내 범위 선택", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                val actionOnly = settings.ttsActionStopsOnly
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (actionOnly) Color(0xFF2563EB) else MaterialTheme.colorScheme.surfaceVariant)
+                                        .clickable { onUpdate(settings.copy(ttsActionStopsOnly = true)) }
+                                        .padding(vertical = 9.dp, horizontal = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        "환승·도착역만",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (actionOnly) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (!actionOnly) Color(0xFF2563EB) else MaterialTheme.colorScheme.surfaceVariant)
+                                        .clickable { onUpdate(settings.copy(ttsActionStopsOnly = false)) }
+                                        .padding(vertical = 9.dp, horizontal = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        "매 정류장·역 모두",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (!actionOnly) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                            Text(
+                                if (settings.ttsActionStopsOnly) "갈아탈 역과 최종 하차역(직전 준비 + 도착)만 음성으로 안내합니다."
+                                else "지나가는 모든 역·정류장마다 다음 정차역을 음성으로 안내합니다.",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                     OutlinedButton(
                         onClick = {

@@ -216,6 +216,7 @@ object TripStorage {
     private const val KEY_FONT_SCALE = "popup_font_scale"
     private const val KEY_ALERT_STOPS = "popup_alert_stops"
     private const val KEY_TTS = "popup_tts_enabled"
+    private const val KEY_TTS_ACTION_ONLY = "popup_tts_action_only"
     private const val KEY_POS_X = "popup_pos_x"
     private const val KEY_POS_Y = "popup_pos_y"
 
@@ -227,7 +228,8 @@ object TripStorage {
             opacity = sp.getFloat(KEY_OPACITY, 0.92f).coerceIn(0.65f, 0.98f),
             fontScale = sp.getFloat(KEY_FONT_SCALE, 1.0f).coerceIn(0.85f, 1.35f),
             alertBeforeStops = sp.getInt(KEY_ALERT_STOPS, 1).coerceIn(1, 3),
-            ttsEnabled = sp.getBoolean(KEY_TTS, false)
+            ttsEnabled = sp.getBoolean(KEY_TTS, false),
+            ttsActionStopsOnly = sp.getBoolean(KEY_TTS_ACTION_ONLY, true)
         )
     }.getOrDefault(PopupSettings())
 
@@ -239,6 +241,7 @@ object TripStorage {
                 .putFloat(KEY_FONT_SCALE, settings.fontScale)
                 .putInt(KEY_ALERT_STOPS, settings.alertBeforeStops)
                 .putBoolean(KEY_TTS, settings.ttsEnabled)
+                .putBoolean(KEY_TTS_ACTION_ONLY, settings.ttsActionStopsOnly)
                 .apply()
         }
     }

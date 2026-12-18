@@ -94,12 +94,17 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
 
     companion object {
         const val CHANNEL_ID = "subway_mini_popup_pro"
+        private const val DEFAULT_BUS_API_KEY = "44f23dddebf40a941542b97fcc3a4ebecc9a8f413dc7bc74c019e1fe732399b3"
+        private const val DEFAULT_SUBWAY_API_KEY = "4c417753516661733433764f416444"
         val activeTripFlow = MutableStateFlow<MultimodalTrip?>(null)
         val settingsFlow = MutableStateFlow(PopupSettings())
         val currentLocationFlow = MutableStateFlow<Location?>(null)
         val lastGpsFixMsFlow = MutableStateFlow(0L)
         val lastMovedMsFlow = MutableStateFlow(0L)
         val liveSpeedMpsFlow = MutableStateFlow<Float?>(null)
+        val livePaceFactorFlow = MutableStateFlow(1.0f)
+        val liveDelaySecondsFlow = MutableStateFlow(0)
+        val liveNextTransferSecFlow = MutableStateFlow<Int?>(null)
     }
 
     private data class StationGeo(val lat: Double, val lng: Double, val mps: Double)
@@ -168,6 +173,61 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
     }
 
     private var movementAnchorLoc: Location? = null
+    private var paceTripId: String = ""
+    private var paceLegIdx: Int = -1
+    private var paceStopIdx: Int = -1
+    private var paceStopEnterMs: Long = 0L
+    private var paceStopEnterProgress: Float = 0f
+
+    private fun updateGpsPaceCalibration(trip: MultimodalTrip, matched: MatchResult) {
+        val now = System.currentTimeMillis()
+        val leg = trip.legs.getOrNull(matched.legIdx) ?: return
+        val stops = leg.stopNames
+        if (trip.id != paceTripId || matched.legIdx != paceLegIdx || paceStopIdx < 0) {
+            paceTripId = trip.id
+            paceLegIdx = matched.legIdx
+            paceStopIdx = matched.stopIdx
+            paceStopEnterMs = now
+            paceStopEnterProgress = matched.progress
+            livePaceFactorFlow.value = 1.0f
+            liveDelaySecondsFlow.value = 0
+            return
+        }
+
+        if (matched.stopIdx > paceStopIdx && stops.size >= 2) {
+            val actualSec = ((now - paceStopEnterMs) / 1000.0).toFloat()
+            var expectedSec = 0f
+            for (i in paceStopIdx until matched.stopIdx.coerceAtMost(stops.lastIndex)) {
+                val base = estimateSegmentSeconds(stops[i], stops[i + 1], leg, null).toFloat()
+                expectedSec += if (i == paceStopIdx) base * (1f - paceStopEnterProgress.coerceIn(0f, 0.9f)) else base
+            }
+            if (matched.stopIdx < stops.lastIndex) {
+                val curBase = estimateSegmentSeconds(stops[matched.stopIdx], stops[matched.stopIdx + 1], leg, null).toFloat()
+                expectedSec += curBase * matched.progress.coerceIn(0f, 0.95f)
+            }
+            if (actualSec in 20f..1800f && expectedSec >= 20f) {
+                val observedRatio = (actualSec / expectedSec).coerceIn(0.65f, 1.85f)
+                livePaceFactorFlow.value = (livePaceFactorFlow.value * 0.55f + observedRatio * 0.45f).coerceIn(0.75f, 1.65f)
+            }
+            paceStopIdx = matched.stopIdx
+            paceStopEnterMs = now
+            paceStopEnterProgress = matched.progress
+            liveDelaySecondsFlow.value = 0
+        } else if (matched.stopIdx == paceStopIdx && matched.stopIdx < stops.lastIndex) {
+            val elapsedSec = ((now - paceStopEnterMs) / 1000.0).toFloat()
+            val deltaProg = (matched.progress - paceStopEnterProgress).coerceAtLeast(0f)
+            if (elapsedSec >= 25f) {
+                val segExpected = estimateSegmentSeconds(stops[matched.stopIdx], stops[matched.stopIdx + 1], leg, null).toFloat() * livePaceFactorFlow.value
+                val expectedForProg = segExpected * deltaProg
+                if (deltaProg >= 0.22f && expectedForProg >= 15f) {
+                    val midRatio = (elapsedSec / expectedForProg).coerceIn(0.75f, 1.65f)
+                    livePaceFactorFlow.value = (livePaceFactorFlow.value * 0.92f + midRatio * 0.08f).coerceIn(0.75f, 1.65f)
+                }
+                val extraDelay = (elapsedSec - expectedForProg - 15f).roundToInt().coerceIn(0, 600)
+                liveDelaySecondsFlow.value = extraDelay
+            }
+        }
+    }
 
     private fun onFreshLocation(loc: Location) {
         val now = System.currentTimeMillis()
@@ -508,7 +568,7 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         loc: Location?
     ): MultimodalTrip = withContext(Dispatchers.IO) {
         val busKey = getSharedPreferences("smp_pro_trips", MODE_PRIVATE)
-            .getString("bus_api_key", "")?.trim().orEmpty()
+            .getString("bus_api_key", "")?.trim().orEmpty().ifBlank { DEFAULT_BUS_API_KEY }
         if (busKey.isEmpty()) return@withContext trip
 
         var detectedCityCode = ""
@@ -581,9 +641,9 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         if (changed) trip.copy(legs = updatedLegs) else trip
     }
 
-    private suspend fun fetchLiveBusBanner(leg: BusLeg): String = withContext(Dispatchers.IO) {
+    private suspend fun fetchLiveBusBanner(leg: BusLeg, isNextTransfer: Boolean = false): String = withContext(Dispatchers.IO) {
         val busKey = getSharedPreferences("smp_pro_trips", MODE_PRIVATE)
-            .getString("bus_api_key", "")?.trim().orEmpty()
+            .getString("bus_api_key", "")?.trim().orEmpty().ifBlank { DEFAULT_BUS_API_KEY }
         if (busKey.isEmpty()) {
             return@withContext "🚌 ${leg.routeNo}번 약 ${leg.nextArrivalMinutes}분 후"
         }
@@ -616,6 +676,11 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
             return@withContext "🚌 ${leg.routeNo}번 도착정보 대기 · 약 ${leg.nextArrivalMinutes}분"
         }
 
+        if (isNextTransfer) {
+            arrivals.firstOrNull()?.predictSeconds?.let { sec ->
+                if (sec in 0..2400) liveNextTransferSecFlow.value = sec
+            }
+        }
         val formatted = arrivals.take(2).joinToString(" · ") { arr ->
             when {
                 arr.predictSeconds <= 70 -> "곧도착"
@@ -638,68 +703,78 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         val g2 = findGeo(nextStop)
         if (g1 == null || g2 == null) {
             return when {
-                isBus -> 150
-                isExpress -> 165
-                else -> 120
+                isBus -> 185
+                isExpress -> 225
+                else -> 165
             }
         }
         val out = FloatArray(1)
         Location.distanceBetween(g1.lat, g1.lng, g2.lat, g2.lng, out)
-        val distM = out[0].toDouble()
+        // Actual road/rail distance is longer than straight-line distance (curves, signals, intersections)
+        val detourFactor = if (isBus) 1.25 else 1.12
+        val distM = out[0].toDouble() * detourFactor
         val baseSpeed = when {
-            isBus -> 6.5
-            isExpress -> 17.8
-            else -> 14.0
+            isBus -> 5.2
+            isExpress -> 16.0
+            else -> 14.2
         }
-        val effectiveSpeed = if (liveSpeedMps != null) {
+        val effectiveSpeed = if (liveSpeedMps != null && liveSpeedMps >= 2.5f) {
             val clampedLive = when {
-                isBus -> liveSpeedMps.toDouble().coerceIn(3.5, 14.0)
-                isExpress -> liveSpeedMps.toDouble().coerceIn(11.0, 25.0)
-                else -> liveSpeedMps.toDouble().coerceIn(9.0, 21.0)
+                isBus -> liveSpeedMps.toDouble().coerceIn(3.0, 9.5)
+                isExpress -> liveSpeedMps.toDouble().coerceIn(11.0, 21.0)
+                else -> liveSpeedMps.toDouble().coerceIn(9.5, 18.0)
             }
-            baseSpeed * 0.7 + clampedLive * 0.3
+            baseSpeed * 0.85 + clampedLive * 0.15
         } else baseSpeed
+        // Per-stop dwell + acceleration/deceleration + bus traffic signal overhead
         val dwellSec = when {
-            isBus -> 25.0
-            isExpress -> 28.0
-            else -> 24.0
+            isBus -> 38.0
+            isExpress -> 38.0
+            else -> 34.0
         }
         val travelSec = (distM / effectiveSpeed) + dwellSec
         return when {
-            isBus -> travelSec.roundToInt().coerceIn(45, 480)
-            isExpress -> travelSec.roundToInt().coerceIn(60, 360)
-            else -> travelSec.roundToInt().coerceIn(55, 260)
+            isBus -> travelSec.roundToInt().coerceIn(60, 540)
+            isExpress -> travelSec.roundToInt().coerceIn(75, 420)
+            else -> travelSec.roundToInt().coerceIn(70, 320)
         }
     }
 
     private fun transferBufferSeconds(fromLeg: com.example.subwayminipopup.data.TripLeg, toLeg: com.example.subwayminipopup.data.TripLeg): Int {
+        // Includes realistic platform/stop walk + average next train/bus waiting time
         if (fromLeg is SubwayLeg && toLeg is SubwayLeg) {
             val l1 = fromLeg.line.substringBefore("(").trim()
             val l2 = toLeg.line.substringBefore("(").trim()
-            return if (l1 == l2) 120 else 240
+            return if (l1 == l2) 330 else 390
         }
-        return 240
+        return 330
     }
 
     private fun computeTotalRemainingSeconds(
         trip: MultimodalTrip,
         curIdx: Int,
         segmentProgress: Float,
-        liveSpeedMps: Float?
+        liveSpeedMps: Float?,
+        paceFactor: Float = 1.0f,
+        extraDelaySec: Int = 0,
+        liveNextTransferSec: Int? = null
     ): Int {
         var totalSec = 0
         val curLeg = trip.currentLeg ?: return 60
         val curStops = curLeg.stopNames
+        val clampedPace = paceFactor.coerceIn(0.75f, 1.65f)
+        val remainStopsInCurLeg = (curStops.lastIndex - curIdx).coerceAtLeast(0)
         if (curStops.size >= 2) {
             for (i in curIdx until curStops.lastIndex) {
-                val segSec = estimateSegmentSeconds(
+                val baseSec = estimateSegmentSeconds(
                     curStops[i],
                     curStops[i + 1],
                     curLeg,
                     if (i == curIdx) liveSpeedMps else null
                 )
+                val segSec = (baseSec * clampedPace).roundToInt()
                 totalSec += if (i == curIdx) {
-                    ((1f - segmentProgress.coerceIn(0f, 1f)) * segSec).roundToInt()
+                    ((1f - segmentProgress.coerceIn(0f, 1f)) * segSec).roundToInt() + extraDelaySec.coerceIn(0, 600)
                 } else {
                     segSec
                 }
@@ -708,7 +783,13 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         var prevLeg = curLeg
         for (legIdx in (trip.activeLegIndex + 1) until trip.legs.size) {
             val nextLeg = trip.legs[legIdx]
-            totalSec += transferBufferSeconds(prevLeg, nextLeg)
+            val isImmediateTransfer = legIdx == trip.activeLegIndex + 1
+            if (isImmediateTransfer && remainStopsInCurLeg <= 2 && liveNextTransferSec != null) {
+                val walkSec = if (prevLeg is SubwayLeg && nextLeg is SubwayLeg) 150 else 180
+                totalSec += (walkSec + liveNextTransferSec).coerceIn(120, 1200)
+            } else {
+                totalSec += transferBufferSeconds(prevLeg, nextLeg)
+            }
             val stops = nextLeg.stopNames
             if (stops.size >= 2) {
                 for (i in 0 until stops.lastIndex) {
@@ -787,12 +868,13 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
 
     private suspend fun fetchDirectedSubwayBanner(
         stationName: String,
-        targetLeg: SubwayLeg
+        targetLeg: SubwayLeg,
+        isNextTransfer: Boolean = false
     ): String = withContext(Dispatchers.IO) {
         val cleanSt = stationName.trim().removeSuffix("역")
         val encodedSt = runCatching { URLEncoder.encode(cleanSt, "UTF-8") }.getOrDefault(cleanSt)
         val customKey = getSharedPreferences("smp_pro_trips", MODE_PRIVATE)
-            .getString("subway_api_key", "")?.trim().orEmpty()
+            .getString("subway_api_key", "")?.trim().orEmpty().ifBlank { DEFAULT_SUBWAY_API_KEY }
 
         fun query(apiKey: String, limit: Int): JSONObject? = runCatching {
             val url = "http://swopenapi.seoul.go.kr/api/subway/$apiKey/json/realtimeStationArrival/0/$limit/$encodedSt"
@@ -859,6 +941,11 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
             .sortedWith(compareBy<Hit> { if (targetLeg.isExpress && !it.isExp) 1 else 0 }.thenBy { it.sec })
             .take(2)
 
+        if (isNextTransfer) {
+            chosen.firstOrNull()?.sec?.let { sec ->
+                if (sec in 0..2400) liveNextTransferSecFlow.value = sec
+            }
+        }
         if (chosen.isEmpty()) "도착 예정 열차 없음"
         else chosen.joinToString(" · ") { it.label }
     }
@@ -872,16 +959,22 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         val activeLeg = trip.legs.getOrNull(trip.activeLegIndex)
         val activeStops = activeLeg?.stopNames.orEmpty()
 
-        // Check if user is already near the transfer stop (end of current leg)
-        var nearTransferStop = false
+        // Distance from user to the transfer/final stop of the active leg
+        var distToTransferStop = Float.MAX_VALUE
         val transferStopName = activeStops.lastOrNull()
         if (transferStopName != null) {
             findGeo(transferStopName)?.let { tg ->
                 Location.distanceBetween(loc.latitude, loc.longitude, tg.lat, tg.lng, distOut)
-                if (distOut[0] <= 260f) nearTransferStop = true
+                distToTransferStop = distOut[0]
             }
         }
-        val atEndOfActiveLeg = activeStops.size >= 2 && trip.activeStopIndex >= activeStops.lastIndex - 1
+        val atFinalTransferStop = activeStops.isNotEmpty() && trip.activeStopIndex >= activeStops.lastIndex
+
+        // If user is on the last segment or already at the final stop and within 105m of the transfer stop,
+        // lock onto (activeLegIndex, activeStops.lastIndex) so "하차·환승" + TTS/vibration ALWAYS fires first!
+        if (activeStops.size >= 2 && trip.activeStopIndex >= activeStops.lastIndex - 1 && distToTransferStop <= 105f) {
+            return MatchResult(trip.activeLegIndex, activeStops.lastIndex, 1f, distToTransferStop)
+        }
 
         // Minimum distance to any stop on the active leg (prevents jumping from Bus Leg 0 to parallel Subway Leg 1)
         var minDistToActiveLeg = Float.MAX_VALUE
@@ -897,12 +990,24 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         trip.legs.forEachIndexed { legIdx, leg ->
             val isSameLeg = legIdx == trip.activeLegIndex
             val isImmediateNextLeg = legIdx == trip.activeLegIndex + 1
-            val atFinalTransferStop = activeStops.isNotEmpty() && trip.activeStopIndex >= activeStops.lastIndex
+
+            // Do NOT jump early to the next leg while still riding the current leg toward the transfer stop.
+            // Only allow switching to the immediate next leg once the user has actually departed the transfer stop along the next leg.
+            if (!isSameLeg) {
+                val departDistReq = if (leg is BusLeg) 130f else 190f
+                if (isImmediateNextLeg) {
+                    if (distToTransferStop <= departDistReq) {
+                        return@forEachIndexed
+                    }
+                } else if (minDistToActiveLeg <= 900f) {
+                    return@forEachIndexed
+                }
+            }
+
             val legSwitchPenalty = when {
                 isSameLeg -> 0f
-                isImmediateNextLeg && atFinalTransferStop -> -140f
-                isImmediateNextLeg && (nearTransferStop || atEndOfActiveLeg) -> -80f
-                nearTransferStop || atEndOfActiveLeg -> 45f
+                isImmediateNextLeg && atFinalTransferStop -> -60f
+                isImmediateNextLeg -> 120f
                 activeLeg is BusLeg && legIdx > trip.activeLegIndex && minDistToActiveLeg <= 900f -> 900f
                 else -> 550f
             }
@@ -1082,6 +1187,9 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                 val lastGpsFixMs by lastGpsFixMsFlow.collectAsState()
                 val lastMovedMs by lastMovedMsFlow.collectAsState()
                 val liveSpeedMps by liveSpeedMpsFlow.collectAsState()
+                val livePaceFactor by livePaceFactorFlow.collectAsState()
+                val liveDelaySeconds by liveDelaySecondsFlow.collectAsState()
+                val liveNextTransferSec by liveNextTransferSecFlow.collectAsState()
 
                 var expanded by remember { mutableStateOf(false) }
                 var isAutoRunning by remember { mutableStateOf(true) }
@@ -1111,6 +1219,7 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                             activeStopIndex = matched.stopIdx
                         )
                     }
+                    updateGpsPaceCalibration(t, matched)
                     segmentProgress = matched.progress
                     gpsMatched = true
                     return true
@@ -1198,7 +1307,7 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
 
                 // Arrival / transfer alert + stop-by-stop Korean TTS
                 var lastSpokenStopKey by remember { mutableStateOf("") }
-                LaunchedEffect(trip?.id, trip?.activeLegIndex, curIdx, settings.alertBeforeStops, settings.ttsEnabled) {
+                LaunchedEffect(trip?.id, trip?.activeLegIndex, curIdx, settings.alertBeforeStops, settings.ttsEnabled, settings.ttsActionStopsOnly) {
                     val t = trip ?: return@LaunchedEffect
                     val isBusLeg = leg is BusLeg
                     val unit = if (isBusLeg) "정류장" else "역"
@@ -1219,13 +1328,17 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                         }
                     }
 
-                    if (settings.ttsEnabled && stops.size >= 2) {
+                    if (stops.size >= 2) {
                         val stopKey = "${t.id}_${t.activeLegIndex}_$curIdx"
                         if (lastSpokenStopKey != stopKey) {
-                            lastSpokenStopKey = stopKey
                             if (remainInLeg == 0) {
-                                speakKorean("${targetClean}${unit}에 도착했습니다. ${actionWord}하세요.")
-                            } else if (hasNextInLeg) {
+                                lastSpokenStopKey = stopKey
+                                triggerArrivalAlert(
+                                    "${targetClean}${unit}에 도착했습니다. ${actionWord}하세요.",
+                                    settings.ttsEnabled
+                                )
+                            } else if (settings.ttsEnabled && !settings.ttsActionStopsOnly && hasNextInLeg) {
+                                lastSpokenStopKey = stopKey
                                 val nextClean = if (isBusLeg) nextName else nextName.removeSuffix("역")
                                 speakKorean("다음 ${unit}은 ${nextClean}${unit}입니다.")
                             }
@@ -1287,9 +1400,17 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                     curRem + futureRem
                 }
 
-                val totalRemainSeconds = remember(trip, curIdx, segmentProgress, liveSpeedMps) {
+                val totalRemainSeconds = remember(trip, curIdx, segmentProgress, liveSpeedMps, livePaceFactor, liveDelaySeconds, liveNextTransferSec) {
                     val t = trip ?: return@remember 60
-                    computeTotalRemainingSeconds(t, curIdx, segmentProgress, liveSpeedMps)
+                    computeTotalRemainingSeconds(
+                        t,
+                        curIdx,
+                        segmentProgress,
+                        liveSpeedMps,
+                        if (fastPreview) 1.0f else livePaceFactor,
+                        if (fastPreview) 0 else liveDelaySeconds,
+                        if (fastPreview) null else liveNextTransferSec
+                    )
                 }
                 val totalRemainMinutes = ceil(totalRemainSeconds / 60.0).toInt().coerceAtLeast(1)
 
@@ -1316,7 +1437,7 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                     while (isActive) {
                         val text = when {
                             curL is BusLeg && nxtL is SubwayLeg -> {
-                                val subEta = fetchDirectedSubwayBanner(nxtL.fromStation, nxtL)
+                                val subEta = fetchDirectedSubwayBanner(nxtL.fromStation, nxtL, isNextTransfer = true)
                                 if (curIdx == 0) {
                                     val busEta = fetchLiveBusBanner(curL)
                                     "$busEta · 🚇 ${nxtL.fromStation}(${nxtL.toStation}방면) $subEta"
@@ -1333,11 +1454,11 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                                 "🚇 ${curL.fromStation}(${curL.toStation}방면) · $subEta"
                             }
                             curL is SubwayLeg && nxtL is SubwayLeg -> {
-                                val subEta = fetchDirectedSubwayBanner(nxtL.fromStation, nxtL)
+                                val subEta = fetchDirectedSubwayBanner(nxtL.fromStation, nxtL, isNextTransfer = true)
                                 "🔄 환승 ${nxtL.fromStation}(${nxtL.toStation}방면) · $subEta"
                             }
                             curL is SubwayLeg && nxtL is BusLeg -> {
-                                val busEta = fetchLiveBusBanner(nxtL)
+                                val busEta = fetchLiveBusBanner(nxtL, isNextTransfer = true)
                                 "🔄 환승 ${nxtL.boardStopName} · $busEta"
                             }
                             curL is SubwayLeg -> {
@@ -1651,7 +1772,7 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                                             .padding(horizontal = 7.dp, vertical = 3.dp)
                                     )
                                     Text(
-                                        text = if (fastPreview) "모의(빠름)" else "실시간 GPS",
+                                        text = if (fastPreview) "모의(빠름)" else if (abs(livePaceFactor - 1f) >= 0.03f) "GPS 보정 ${String.format(Locale.US, "%.2f", livePaceFactor)}x" else "실시간 GPS",
                                         color = if (fastPreview) Color(0xFFFBBF24) else Color(0xFF34D399),
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,

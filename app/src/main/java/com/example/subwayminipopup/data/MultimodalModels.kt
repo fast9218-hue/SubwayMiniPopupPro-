@@ -105,5 +105,6 @@ data class PopupSettings(
     val opacity: Float = 0.95f,
     val fontScale: Float = 1.0f,
     val alertBeforeStops: Int = 1,
-    val ttsEnabled: Boolean = false
+    val ttsEnabled: Boolean = false,
+    val ttsActionStopsOnly: Boolean = true
 )

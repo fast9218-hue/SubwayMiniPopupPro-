@@ -161,20 +161,22 @@ private fun parseArrivalJson(body: String): List<RealtimeTrainArrival>? = runCat
         val secs = o.optString("barvlDt", "0").toIntOrNull() ?: 0
         val status = o.optString("btrainSttus", "")
         val isExp = status.contains("급행") || status.contains("특급") || trainLineNm.contains("급행")
+        val stopsAwayMatch = Regex("""\[?(\d+)\]?\s*번째\s*전역""").find(arvlMsg2)
+        val minsMatch = Regex("""(\d+)\s*분""").find(arvlMsg2)
+        val isHereNow = (arvlMsg2.contains("진입") || arvlMsg2.contains("도착")) && !arvlMsg2.contains("전역")
+        val estSec: Int = when {
+            isHereNow -> 0
+            secs > 0 -> secs
+            arvlMsg2.contains("전역 출발") -> 90
+            arvlMsg2.contains("전역 도착") || arvlMsg2.contains("전역 진입") -> 130
+            minsMatch != null -> (minsMatch.groupValues[1].toIntOrNull() ?: 1) * 60
+            stopsAwayMatch != null -> (stopsAwayMatch.groupValues[1].toIntOrNull() ?: 1).coerceIn(1, 25) * (if (isExp) 145 else 135)
+            else -> -1
+        }
         val shortMsg = when {
-            arvlMsg2.contains("진입") -> "곧 진입"
-            arvlMsg2.contains("도착") && !arvlMsg2.contains("전역") -> "도착"
-            arvlMsg2.contains("전역 도착") -> "전역 도착"
-            arvlMsg2.contains("전역 진입") -> "전역 진입"
-            arvlMsg2.contains("전역 출발") -> "전역 출발"
-            secs >= 60 -> {
-                val m = secs / 60
-                val s = secs % 60
-                if (s >= 10) "${m}분 ${s}초" else "${m}분 후"
-            }
-            secs in 1..59 -> "${secs}초 후"
-            arvlMsg2.isNotBlank() -> arvlMsg2.replace("[", "").replace("]", "")
-            else -> "운행 중"
+            estSec < 0 -> "운행 중"
+            estSec <= 60 -> "곧 도착"
+            else -> "${kotlin.math.ceil(estSec / 60.0).toInt()}분 후 도착"
         }
         out.add(
             RealtimeTrainArrival(
@@ -184,18 +186,12 @@ private fun parseArrivalJson(body: String): List<RealtimeTrainArrival>? = runCat
                 destHeading = heading,
                 arrivalMsg = shortMsg,
                 currentPos = arvlMsg3,
-                arrivalSeconds = secs,
+                arrivalSeconds = if (estSec >= 0) estSec else 99999,
                 isExpress = isExp
             )
         )
     }
-    out.sortedBy {
-        when {
-            it.arrivalMsg.contains("도착") || it.arrivalMsg.contains("진입") -> 0
-            it.arrivalSeconds > 0 -> it.arrivalSeconds
-            else -> 99999
-        }
-    }
+    out.sortedBy { it.arrivalSeconds }
 }.getOrNull()
 
 private suspend fun fetchRealtimeSubwayArrivals(
@@ -654,8 +650,8 @@ fun HomeTabContent(
                 }.awaitAll().toMap()
             }
             realtimeMap = fetched
-            lastUpdatedLabel = "${timeFmt.format(Date())} 기준 · 30초마다 자동 갱신"
-            delay(30_000L)
+            lastUpdatedLabel = "${timeFmt.format(Date())} 기준 · 2분마다 자동 갱신 (↻ 즉시)"
+            delay(120_000L)
         }
     }
 

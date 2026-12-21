@@ -100,6 +100,7 @@ data class StationRealtimeState(
 private const val PREF_TRIPS = "smp_pro_trips"
 private const val KEY_REALTIME_HUBS = "last_train_hubs_v1"
 private const val KEY_SUBWAY_API_KEY = "subway_api_key"
+private const val KEY_ONBOARDING_DONE = "has_completed_onboarding"
 private const val DEFAULT_BUS_API_KEY = "44f23dddebf40a941542b97fcc3a4ebecc9a8f413dc7bc74c019e1fe732399b3"
 private const val DEFAULT_SUBWAY_API_KEY = "4c417753516661733433764f416444"
 private val DEFAULT_HUB_STATIONS = listOf("제물포", "구로", "명학", "강남")
@@ -378,6 +379,8 @@ fun SubwayMiniPopupProApp(
     var selectedTripId by remember { mutableStateOf(savedTrips.firstOrNull()?.id) }
     var hubStations by remember { mutableStateOf(loadHubStations(context)) }
     var permStatus by remember { mutableStateOf(checkPermissions(context)) }
+    val appPrefs = remember { context.getSharedPreferences(PREF_TRIPS, Context.MODE_PRIVATE) }
+    var showOnboarding by remember { mutableStateOf(!appPrefs.getBoolean(KEY_ONBOARDING_DONE, false)) }
 
     val permLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -574,6 +577,7 @@ fun SubwayMiniPopupProApp(
                     onRequestLocation = { requestLocationAndNotif() },
                     onOpenOverlaySettings = onOpenOverlaySettings,
                     onOpenAppSettings = onOpenAppSettings,
+                    onOpenOnboarding = { showOnboarding = true },
                     onUpdate = {
                         settings = it
                         TripStorage.saveSettings(context, it)
@@ -582,6 +586,116 @@ fun SubwayMiniPopupProApp(
                 )
             }
         }
+    }
+
+    if (showOnboarding) {
+        var obOrigin by remember { mutableStateOf("") }
+        var obDest by remember { mutableStateOf("") }
+        var obStatus by remember { mutableStateOf<String?>(null) }
+        val obOriginHints = remember(obOrigin, pathFinder) {
+            if (obOrigin.isBlank()) emptyList() else pathFinder?.searchCandidates(obOrigin)?.take(3).orEmpty()
+        }
+        val obDestHints = remember(obDest, pathFinder) {
+            if (obDest.isBlank()) emptyList() else pathFinder?.searchCandidates(obDest)?.take(3).orEmpty()
+        }
+        AlertDialog(
+            onDismissRequest = {
+                appPrefs.edit().putBoolean(KEY_ONBOARDING_DONE, true).apply()
+                showOnboarding = false
+            },
+            title = { Text("🚀 내 출퇴근 경로 10초 설정", fontWeight = FontWeight.ExtraBold, fontSize = 16.sp) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "집(출발)과 회사·학교(도착) 역이나 버스 정류장을 입력하면 출근·퇴근 경로를 자동으로 만들어 드립니다.",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = obOrigin,
+                        onValueChange = { obOrigin = it; obStatus = null },
+                        label = { Text("출발지 (예: 홍대입구, 제일시장)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (obOriginHints.isNotEmpty()) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            obOriginHints.forEach { hint ->
+                                Text(
+                                    text = hint,
+                                    fontSize = 11.sp,
+                                    color = Color(0xFF93C5FD),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Color(0xFF1E293B))
+                                        .clickable { obOrigin = hint }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = obDest,
+                        onValueChange = { obDest = it; obStatus = null },
+                        label = { Text("도착지 (예: 강남, 판교, 명학)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (obDestHints.isNotEmpty()) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            obDestHints.forEach { hint ->
+                                Text(
+                                    text = hint,
+                                    fontSize = 11.sp,
+                                    color = Color(0xFF93C5FD),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Color(0xFF1E293B))
+                                        .clickable { obDest = hint }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                    if (!obStatus.isNullOrBlank()) {
+                        Text(obStatus ?: "", fontSize = 11.sp, color = Color(0xFFFBBF24))
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val o = obOrigin.trim()
+                    val d = obDest.trim()
+                    if (o.isEmpty() || d.isEmpty()) {
+                        obStatus = "출발지와 도착지를 모두 입력해 주세요."
+                        return@Button
+                    }
+                    val go = pathFinder?.planSmartRoute(o, d)
+                    val back = pathFinder?.planSmartRoute(d, o)
+                    if (go == null) {
+                        obStatus = "해당 경로를 찾지 못했습니다. 역 이름(예: 강남, 홍대입구)으로 다시 입력해 주세요."
+                        return@Button
+                    }
+                    val goLabeled = go.copy(id = "commute_go_${System.currentTimeMillis()}", name = "내 출근 (${o}→${d})")
+                    val backLabeled = (back ?: go.reversed()).copy(id = "commute_back_${System.currentTimeMillis() + 1}", name = "내 퇴근 (${d}→${o})")
+                    val merged = listOf(goLabeled, backLabeled) + savedTrips.filterNot { it.id == goLabeled.id || it.id == backLabeled.id }
+                    persistTrips(merged)
+                    selectedTripId = goLabeled.id
+                    appPrefs.edit().putBoolean(KEY_ONBOARDING_DONE, true).apply()
+                    showOnboarding = false
+                }) {
+                    Text("출퇴근 자동 생성", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    appPrefs.edit().putBoolean(KEY_ONBOARDING_DONE, true).apply()
+                    showOnboarding = false
+                }) {
+                    Text("기본 경로로 시작")
+                }
+            }
+        )
     }
 }
 
@@ -1956,6 +2070,7 @@ fun SettingsTabContent(
     onRequestLocation: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
     onOpenAppSettings: () -> Unit,
+    onOpenOnboarding: () -> Unit = {},
     onUpdate: (PopupSettings) -> Unit
 ) {
     val ctx = LocalContext.current
@@ -1973,6 +2088,12 @@ fun SettingsTabContent(
         item {
             ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(
+                        onClick = onOpenOnboarding,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("🚀 내 출퇴근 경로 새로 설정 (10초 마법사)", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
                     Text("필수 권한 관리 (GPS · 알림 · 팝업)", fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
 
                     PermissionRow(

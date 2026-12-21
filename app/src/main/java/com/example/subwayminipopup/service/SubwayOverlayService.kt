@@ -656,7 +656,8 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
 
         var detectedCityCode = ""
         if (loc != null) {
-            val nearby = BusApiFixed.fetchNearbyBusStops(busKey, loc.latitude, loc.longitude)
+            val tagoNearby = BusApiFixed.fetchNearbyBusStops(busKey, loc.latitude, loc.longitude)
+            val nearby = tagoNearby.ifEmpty { BusApiFixed.fetchSeoulNearbyStops(busKey, loc.latitude, loc.longitude) }
             for (st in nearby) {
                 if (detectedCityCode.isEmpty() && st.cityCode.isNotBlank()) {
                     detectedCityCode = st.cityCode
@@ -675,7 +676,14 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         val updatedLegs = trip.legs.map { leg ->
             if (leg !is BusLeg) return@map leg
             val cityCode = detectedCityCode.ifBlank { defaultCityCodeForRegion(leg.region) }
-            val routeStops = BusApiFixed.fetchBusRouteStops(busKey, cityCode, leg.routeNo)
+            val isSeoulRoute = cityCode == "11" || leg.region.contains("서울")
+            val routeStops = if (isSeoulRoute) {
+                BusApiFixed.fetchSeoulBusRouteStops(busKey, leg.routeNo)
+                    .ifEmpty { BusApiFixed.fetchBusRouteStops(busKey, cityCode, leg.routeNo) }
+            } else {
+                BusApiFixed.fetchBusRouteStops(busKey, cityCode, leg.routeNo)
+                    .ifEmpty { BusApiFixed.fetchSeoulBusRouteStops(busKey, leg.routeNo) }
+            }
             if (routeStops.isEmpty()) return@map leg
 
             for (rs in routeStops) {
@@ -739,7 +747,13 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         if (pair == null) {
             val g = findGeo(leg.boardStopName)
             if (g != null) {
-                val nearby = BusApiFixed.fetchNearbyBusStops(busKey, g.lat, g.lng)
+                val nearby = if (leg.region.contains("서울")) {
+                    BusApiFixed.fetchSeoulNearbyStops(busKey, g.lat, g.lng)
+                        .ifEmpty { BusApiFixed.fetchNearbyBusStops(busKey, g.lat, g.lng) }
+                } else {
+                    BusApiFixed.fetchNearbyBusStops(busKey, g.lat, g.lng)
+                        .ifEmpty { BusApiFixed.fetchSeoulNearbyStops(busKey, g.lat, g.lng) }
+                }
                 val matched = nearby.firstOrNull { stopNamesRoughlyMatch(it.name, leg.boardStopName) }
                     ?: nearby.firstOrNull()
                 if (matched != null && matched.cityCode.isNotBlank() && matched.nodeId.isNotBlank()) {
@@ -754,7 +768,11 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
             return@withContext "🚌 ${leg.routeNo}번 약 ${leg.nextArrivalMinutes}분 후"
         }
 
-        val arrivals = BusApiFixed.fetchTagoArrivals(busKey, pair.first, pair.second, leg.routeNo)
+        val arrivals = if (pair.first == "11" || pair.second.startsWith("SEOUL:")) {
+            BusApiFixed.fetchSeoulBusArrivals(busKey, pair.second, leg.routeNo)
+        } else {
+            BusApiFixed.fetchTagoArrivals(busKey, pair.first, pair.second, leg.routeNo)
+        }
         if (arrivals.isEmpty()) {
             return@withContext "🚌 ${leg.routeNo}번 도착정보 대기 · 약 ${leg.nextArrivalMinutes}분"
         }
@@ -1118,30 +1136,32 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         }
         val atFinalTransferStop = activeStops.isNotEmpty() && trip.activeStopIndex >= activeStops.lastIndex
         val transferLatchKey = "${trip.id}_${trip.activeLegIndex}"
-        if (atFinalTransferStop || (activeStops.size >= 2 && trip.activeStopIndex >= activeStops.lastIndex - 1 && distToTransferStop <= 220f)) {
+        val arrivalRadius = if (activeLeg is BusLeg) 110f else 150f
+        // ONLY latch transfer arrival when ACTUALLY within arrivalRadius of the transfer stop (or already at final stop).
+        if (atFinalTransferStop || (activeStops.size >= 2 && trip.activeStopIndex >= activeStops.lastIndex - 1 && distToTransferStop <= arrivalRadius)) {
             reachedTransferKey = transferLatchKey
         }
         val hasPassedTransferStop = reachedTransferKey == transferLatchKey
 
-        // If user is on the last segment or already at the final stop and within 105m of the transfer stop,
-        // lock onto (activeLegIndex, activeStops.lastIndex) so "하차·환승" + TTS/vibration ALWAYS fires first!
-        if (activeStops.size >= 2 && trip.activeStopIndex >= activeStops.lastIndex - 1 && distToTransferStop <= 105f) {
+        // While within arrivalRadius of the transfer/final stop, lock onto (activeLegIndex, activeStops.lastIndex)
+        // so "하차·환승" + vibration/TTS ALWAYS fires before switching legs.
+        if (activeStops.size >= 2 && trip.activeStopIndex >= activeStops.lastIndex - 1 && distToTransferStop <= arrivalRadius) {
             return MatchResult(trip.activeLegIndex, activeStops.lastIndex, 1f, distToTransferStop)
         }
 
-        // Check if user is already right next to an intermediate/downstream stop of the next bus/subway leg
-        // (crucial when Bus 33 goes east from 제물포 -> 수봉공원 -> 도화초 overlapping Line 1 주안 -> 제물포!)
+        // Only snap to a downstream stop of the next leg AFTER actually passing the transfer stop
+        // (prevents jumping early on overlapping tracks like 주안->제물포 vs 제물포->수봉공원).
         val nextLegObj = trip.legs.getOrNull(trip.activeLegIndex + 1)
         var nearNextLegDownstreamStop = false
         var minDistToNextLegNonShared = Float.MAX_VALUE
-        if (nextLegObj != null) {
+        if (hasPassedTransferStop && nextLegObj != null) {
             val nextStops = nextLegObj.stopNames
             for (sIdx in 1 until nextStops.size) {
                 val g = findGeo(nextStops[sIdx]) ?: continue
                 Location.distanceBetween(loc.latitude, loc.longitude, g.lat, g.lng, distOut)
                 if (distOut[0] < minDistToNextLegNonShared) minDistToNextLegNonShared = distOut[0]
             }
-            if (minDistToNextLegNonShared <= 240f && distToTransferStop >= 150f) {
+            if (minDistToNextLegNonShared <= 240f && distToTransferStop >= 140f) {
                 nearNextLegDownstreamStop = true
             }
         }
@@ -1161,11 +1181,14 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
             val isSameLeg = legIdx == trip.activeLegIndex
             val isImmediateNextLeg = legIdx == trip.activeLegIndex + 1
 
-            // Do NOT jump early to the next leg while still right at the transfer stop.
-            // Once departed past departDistReq (or already at a downstream stop of the next leg), allow immediate handoff.
+            // Require actually passing the transfer stop (unless starting mid-trip far from active leg)
+            // and departing past departDistReq before switching to the next leg.
             if (!isSameLeg) {
-                val departDistReq = if (leg is BusLeg) 120f else 190f
+                val departDistReq = if (leg is BusLeg) 130f else 190f
                 if (isImmediateNextLeg) {
+                    if (!hasPassedTransferStop && minDistToActiveLeg <= 900f) {
+                        return@forEachIndexed
+                    }
                     if (distToTransferStop <= departDistReq && !nearNextLegDownstreamStop) {
                         return@forEachIndexed
                     }
@@ -1174,10 +1197,11 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                 }
             }
 
+            val departDistReq = if (leg is BusLeg) 130f else 190f
             val legSwitchPenalty = when {
                 isSameLeg -> 0f
                 isImmediateNextLeg && nearNextLegDownstreamStop -> -260f
-                isImmediateNextLeg && hasPassedTransferStop && distToTransferStop >= 120f -> -220f
+                isImmediateNextLeg && hasPassedTransferStop && distToTransferStop >= departDistReq -> -220f
                 isImmediateNextLeg && atFinalTransferStop -> -80f
                 isImmediateNextLeg -> 120f
                 activeLeg is BusLeg && legIdx > trip.activeLegIndex && minDistToActiveLeg <= 900f -> 900f
@@ -1409,6 +1433,7 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                     tripStartMs = System.currentTimeMillis()
                     arrivedElapsedMs = null
                     reachedTransferKey = ""
+                    dismissedArrivalPopup = false
                     val rawTrip = trip ?: return@LaunchedEffect
                     val expandedTrip = expandKnownBusStops(rawTrip)
                     val expandedChanged = expandedTrip !== rawTrip
@@ -1477,11 +1502,31 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                 val nextName = if (hasNextInLeg) stops[curIdx + 1] else "하차·환승"
                 val afterNextName = if (curIdx + 2 < stops.size) stops[curIdx + 2] else null
                 val remainInLeg = (stops.size - 1 - curIdx).coerceAtLeast(0)
-                val isFinalDestinationArrived = trip != null && trip?.nextLeg == null && stops.size >= 2 && remainInLeg == 0
+                var dismissedArrivalPopup by remember { mutableStateOf(false) }
+                val finalStopName = trip?.legs?.lastOrNull()?.stopNames?.lastOrNull().orEmpty()
+                val distToFinalDestMeters = remember(currentLocation, finalStopName) {
+                    val loc = currentLocation ?: return@remember null
+                    val fg = findGeo(finalStopName) ?: return@remember null
+                    val out = FloatArray(1)
+                    Location.distanceBetween(loc.latitude, loc.longitude, fg.lat, fg.lng, out)
+                    out[0]
+                }
+                val isPhysicallyNearFinalDest = fastPreview || (distToFinalDestMeters != null && distToFinalDestMeters <= 450f)
+                val isFinalDestinationArrived = !dismissedArrivalPopup &&
+                    trip != null &&
+                    trip?.nextLeg == null &&
+                    stops.size >= 2 &&
+                    remainInLeg == 0 &&
+                    isPhysicallyNearFinalDest
                 LaunchedEffect(isFinalDestinationArrived) {
                     if (isFinalDestinationArrived && arrivedElapsedMs == null) {
                         arrivedElapsedMs = (System.currentTimeMillis() - tripStartMs).coerceAtLeast(1000L)
                         isAutoRunning = false
+                    }
+                }
+                LaunchedEffect(trip?.id, isPhysicallyNearFinalDest) {
+                    if (!isPhysicallyNearFinalDest && dismissedArrivalPopup) {
+                        dismissedArrivalPopup = false
                     }
                 }
 
@@ -1591,11 +1636,13 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                             else -> 0f
                         }
                         if (factor > 0f) {
-                            val maxCap = if (leg is BusLeg) 0.96f else 1f
+                            val maxCap = if (fastPreview) 1f else 0.96f
                             segmentProgress = (segmentProgress + stepDelta * factor).coerceAtMost(maxCap)
                         }
                     }
-                    if (isAutoRunning && segmentProgress >= 1f && (fastPreview || leg is SubwayLeg)) {
+                    // Only auto-advance stops from the timer in fastPreview mode.
+                    // In real GPS mode, stops advance via live GPS matching (or manual ▶ tap).
+                    if (isAutoRunning && segmentProgress >= 1f && fastPreview) {
                         delay(450L)
                         val moved = advanceStop(1)
                         segmentProgress = if (moved) 0f else 1f
@@ -1741,6 +1788,24 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                                 fontWeight = FontWeight.ExtraBold
                             )
                         }
+                        Text(
+                            text = "아직 도착 전 · 계속 안내",
+                            color = Color(0xFF93C5FD),
+                            fontSize = (11.5f * settings.fontScale).sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    dismissedArrivalPopup = true
+                                    arrivedElapsedMs = null
+                                    isAutoRunning = true
+                                    fastPreview = false
+                                    manualOverrideUntilMs = 0L
+                                    startLocationUpdates()
+                                    syncToGpsLocation()
+                                }
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
                     }
                 } else Column(
                     modifier = Modifier

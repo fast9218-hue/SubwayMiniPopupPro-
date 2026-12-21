@@ -47,6 +47,7 @@ data class TagoRouteStop(
 
 object BusApiFixed {
     private const val SEOUL_HTTPS = "https://ws.bus.go.kr/api/rest"
+    private const val SEOUL_HTTP = "http://ws.bus.go.kr/api/rest"
     private const val GYEONGGI_V2 = "https://apis.data.go.kr/6410000"
     private const val TAGO_V1 = "https://apis.data.go.kr/1613000"
 
@@ -222,6 +223,128 @@ object BusApiFixed {
                 isLowPlate = low
             )
         }.sortedBy { it.predictSeconds }
+    }
+
+    private fun extractSeoulItems(jsonBody: String?): List<JSONObject> {
+        if (jsonBody.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val root = JSONObject(jsonBody)
+            val msgBody = root.optJSONObject("msgBody") ?: return@runCatching emptyList()
+            val raw = msgBody.opt("itemList") ?: return@runCatching emptyList()
+            when (raw) {
+                is JSONArray -> List(raw.length()) { i -> raw.optJSONObject(i) }.filterNotNull()
+                is JSONObject -> listOf(raw)
+                else -> emptyList()
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun fetchSeoulNearbyStops(
+        serviceKey: String,
+        lat: Double,
+        lng: Double
+    ): List<TagoBusStop> = withContext(Dispatchers.IO) {
+        val encodedKey = normalizeServiceKey(serviceKey)
+        if (encodedKey.isEmpty()) return@withContext emptyList()
+        val urlStr = "$SEOUL_HTTP/stationinfo/getStationByPos" +
+            "?serviceKey=$encodedKey&tmX=$lng&tmY=$lat&radius=350&resultType=json"
+        val items = extractSeoulItems(httpGetText(urlStr))
+        items.mapNotNull { o ->
+            val arsId = o.optString("arsId", "").trim()
+            val stId = o.optString("stationId", "").trim()
+            val name = o.optString("stationNm", "").trim()
+            val la = o.optDouble("gpsY", Double.NaN)
+            val lo = o.optDouble("gpsX", Double.NaN)
+            val idVal = if (arsId.isNotEmpty() && arsId != "0") "SEOUL:$arsId" else if (stId.isNotEmpty()) "SEOUL:$stId" else ""
+            if (idVal.isEmpty() || name.isEmpty() || la.isNaN() || lo.isNaN()) null
+            else TagoBusStop("11", idVal, arsId, name, la, lo)
+        }
+    }
+
+    suspend fun fetchSeoulBusRouteStops(
+        serviceKey: String,
+        routeNo: String
+    ): List<TagoRouteStop> = withContext(Dispatchers.IO) {
+        val encodedKey = normalizeServiceKey(serviceKey)
+        if (encodedKey.isEmpty()) return@withContext emptyList()
+        val cleanNo = routeNo.trim().removeSuffix("번")
+        val encNo = runCatching { URLEncoder.encode(cleanNo, "UTF-8") }.getOrDefault(cleanNo)
+
+        val listUrl = "$SEOUL_HTTP/busRouteInfo/getBusRouteList" +
+            "?serviceKey=$encodedKey&strSrch=$encNo&resultType=json"
+        val routes = extractSeoulItems(httpGetText(listUrl))
+        val matched = routes.firstOrNull {
+            it.optString("busRouteNm", "").trim().equals(cleanNo, ignoreCase = true)
+        } ?: routes.firstOrNull() ?: return@withContext emptyList()
+
+        val routeId = matched.optString("busRouteId", "").trim()
+        if (routeId.isEmpty()) return@withContext emptyList()
+
+        // Note: Seoul Open API endpoint spelling is literally "getStaionByRoute"
+        val stopsUrl = "$SEOUL_HTTP/busRouteInfo/getStaionByRoute" +
+            "?serviceKey=$encodedKey&busRouteId=$routeId&resultType=json"
+        val stopItems = extractSeoulItems(httpGetText(stopsUrl))
+        stopItems.mapNotNull { o ->
+            val name = o.optString("stationNm", "").trim()
+            val arsId = o.optString("arsId", "").trim()
+            val stId = o.optString("station", "").trim()
+            val la = o.optDouble("gpsY", Double.NaN)
+            val lo = o.optDouble("gpsX", Double.NaN)
+            val seq = o.optInt("seq", 0)
+            val nodeId = if (arsId.isNotEmpty() && arsId != "0") "SEOUL:$arsId" else if (stId.isNotEmpty()) "SEOUL:$stId" else ""
+            if (name.isEmpty() || la.isNaN() || lo.isNaN()) null
+            else TagoRouteStop(name, nodeId, la, lo, seq)
+        }.sortedBy { it.order }
+    }
+
+    suspend fun fetchSeoulBusArrivals(
+        serviceKey: String,
+        arsIdRaw: String,
+        routeNoFilter: String? = null
+    ): List<BusArrivalFixed> = withContext(Dispatchers.IO) {
+        val encodedKey = normalizeServiceKey(serviceKey)
+        val cleanArs = arsIdRaw.trim().removePrefix("SEOUL:")
+        if (encodedKey.isEmpty() || cleanArs.isEmpty() || cleanArs == "0") return@withContext emptyList()
+        val urlStr = "$SEOUL_HTTP/stationinfo/getStationByUid" +
+            "?serviceKey=$encodedKey&arsId=$cleanArs&resultType=json"
+        val items = extractSeoulItems(httpGetText(urlStr))
+        val cleanFilter = routeNoFilter?.trim()?.removeSuffix("번").orEmpty()
+        val out = ArrayList<BusArrivalFixed>()
+        for (o in items) {
+            val rNo = o.optString("rtNm", "").trim()
+            if (rNo.isEmpty()) continue
+            if (cleanFilter.isNotEmpty() && !rNo.equals(cleanFilter, ignoreCase = true)) continue
+            val routeId = o.optString("busRouteId", "")
+            val t1 = o.optInt("traTime1", -1)
+            val msg1 = o.optString("arrmsg1", "")
+            val t2 = o.optInt("traTime2", -1)
+            val msg2 = o.optString("arrmsg2", "")
+            fun addIfValid(sec: Int, msg: String) {
+                val resolvedSec = when {
+                    sec > 0 -> sec
+                    msg.contains("곧 도착") || msg.contains("도착") -> 30
+                    else -> {
+                        val m = Regex("""(\d+)\s*분""").find(msg)?.groupValues?.get(1)?.toIntOrNull()
+                        if (m != null) m * 60 else -1
+                    }
+                }
+                if (resolvedSec < 0) return
+                val stopsMatch = Regex("""(\d+)\s*번째\s*전""").find(msg)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                out.add(
+                    BusArrivalFixed(
+                        routeNo = rNo,
+                        routeId = routeId,
+                        predictMinutes = ceil(resolvedSec / 60.0).toInt().coerceAtLeast(1),
+                        predictSeconds = resolvedSec,
+                        remainStops = stopsMatch,
+                        isLowPlate = msg.contains("저상")
+                    )
+                )
+            }
+            addIfValid(t1, msg1)
+            addIfValid(t2, msg2)
+        }
+        out.sortedBy { it.predictSeconds }
     }
 
     suspend fun fetchArrivalsUnified(

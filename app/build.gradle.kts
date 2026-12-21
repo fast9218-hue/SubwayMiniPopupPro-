@@ -12,8 +12,8 @@ android {
         applicationId = "com.example.subwayminipopup.pro"
         minSdk = 26
         targetSdk = 35
-        versionCode = 227
-        versionName = "2.3.5-pro"
+        versionCode = 230
+        versionName = "2.4.0-pro"
     }
 
     buildTypes {

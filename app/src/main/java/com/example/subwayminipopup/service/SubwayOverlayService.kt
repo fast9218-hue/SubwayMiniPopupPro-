@@ -1399,6 +1399,7 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                 var lastApproachingKey by remember { mutableStateOf("") }
                 var tripStartMs by remember { mutableStateOf(System.currentTimeMillis()) }
                 var arrivedElapsedMs by remember { mutableStateOf<Long?>(null) }
+                var dismissedArrivalPopup by remember { mutableStateOf(false) }
 
                 // Live 15-second wall-clock ticker so ETA ("18:13 도착") never goes stale
                 LaunchedEffect(Unit) {
@@ -1502,7 +1503,6 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                 val nextName = if (hasNextInLeg) stops[curIdx + 1] else "하차·환승"
                 val afterNextName = if (curIdx + 2 < stops.size) stops[curIdx + 2] else null
                 val remainInLeg = (stops.size - 1 - curIdx).coerceAtLeast(0)
-                var dismissedArrivalPopup by remember { mutableStateOf(false) }
                 val finalStopName = trip?.legs?.lastOrNull()?.stopNames?.lastOrNull().orEmpty()
                 val distToFinalDestMeters = remember(currentLocation, finalStopName) {
                     val loc = currentLocation ?: return@remember null

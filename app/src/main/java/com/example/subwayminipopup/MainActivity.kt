@@ -622,13 +622,13 @@ fun SubwayMiniPopupProApp(
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             obOriginHints.forEach { hint ->
                                 Text(
-                                    text = hint,
+                                    text = hint.name,
                                     fontSize = 11.sp,
                                     color = Color(0xFF93C5FD),
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(8.dp))
                                         .background(Color(0xFF1E293B))
-                                        .clickable { obOrigin = hint }
+                                        .clickable { obOrigin = hint.name }
                                         .padding(horizontal = 8.dp, vertical = 4.dp)
                                 )
                             }
@@ -645,13 +645,13 @@ fun SubwayMiniPopupProApp(
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             obDestHints.forEach { hint ->
                                 Text(
-                                    text = hint,
+                                    text = hint.name,
                                     fontSize = 11.sp,
                                     color = Color(0xFF93C5FD),
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(8.dp))
                                         .background(Color(0xFF1E293B))
-                                        .clickable { obDest = hint }
+                                        .clickable { obDest = hint.name }
                                         .padding(horizontal = 8.dp, vertical = 4.dp)
                                 )
                             }
@@ -670,14 +670,14 @@ fun SubwayMiniPopupProApp(
                         obStatus = "출발지와 도착지를 모두 입력해 주세요."
                         return@Button
                     }
-                    val go = pathFinder?.planSmartRoute(o, d)
-                    val back = pathFinder?.planSmartRoute(d, o)
+                    val go = planSmartRoute(repo, pathFinder, o, d)
+                    val back = planSmartRoute(repo, pathFinder, d, o)
                     if (go == null) {
                         obStatus = "해당 경로를 찾지 못했습니다. 역 이름(예: 강남, 홍대입구)으로 다시 입력해 주세요."
                         return@Button
                     }
-                    val goLabeled = go.copy(id = "commute_go_${System.currentTimeMillis()}", name = "내 출근 (${o}→${d})")
-                    val backLabeled = (back ?: go.reversed()).copy(id = "commute_back_${System.currentTimeMillis() + 1}", name = "내 퇴근 (${d}→${o})")
+                    val goLabeled = go.copy(id = "commute_go_${System.currentTimeMillis()}", title = "내 출근 (${o}→${d})")
+                    val backLabeled = (back ?: go.reversed()).copy(id = "commute_back_${System.currentTimeMillis() + 1}", title = "내 퇴근 (${d}→${o})")
                     val merged = listOf(goLabeled, backLabeled) + savedTrips.filterNot { it.id == goLabeled.id || it.id == backLabeled.id }
                     persistTrips(merged)
                     selectedTripId = goLabeled.id

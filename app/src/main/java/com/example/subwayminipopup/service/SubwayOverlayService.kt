@@ -31,6 +31,7 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -1852,9 +1853,12 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                                 fontSize = (15 * settings.fontScale).sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .basicMarquee(iterations = Int.MAX_VALUE, velocity = 36.dp)
                             )
                         }
+                        Spacer(Modifier.width(6.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                             Box(
                                 modifier = Modifier
@@ -1927,9 +1931,11 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                             fontSize = (12.5f * settings.fontScale).sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
+                                .basicMarquee(iterations = Int.MAX_VALUE, velocity = 36.dp)
                         )
+                        Spacer(Modifier.width(6.dp))
                         if (manualRemainSec > 0) {
                             Text(
                                 text = "${manualRemainSec}s",
@@ -1980,8 +1986,9 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                                 fontSize = (10.5f * settings.fontScale).sp,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .basicMarquee(iterations = Int.MAX_VALUE, velocity = 36.dp)
                             )
                             Spacer(Modifier.width(4.dp))
                             Text(
@@ -2054,7 +2061,11 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                                     text = "다음 구간: $nextName › $next2",
                                     color = Color(0xFF93C5FD),
                                     fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .basicMarquee(iterations = Int.MAX_VALUE, velocity = 36.dp)
                                 )
                             }
 
